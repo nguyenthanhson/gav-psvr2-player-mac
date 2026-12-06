@@ -1,8 +1,8 @@
 // MKV playback. AVFoundation cannot open Matroska at all (still true on
 // macOS 26), so an .mkv is remuxed into an MP4 first: the video stream is
 // copied as is (HEVC retagged hvc1), audio AVFoundation can decode is copied
-// too, the rest (DTS, TrueHD, FLAC, Opus, PCM…) becomes AAC. Subtitles are
-// dropped. Needs ffmpeg/ffprobe from Homebrew.
+// too, the rest (DTS, TrueHD, FLAC, Opus, PCM…) becomes AAC. Text subtitles
+// become mov_text tracks (bitmap ones are dropped). Needs ffmpeg/ffprobe from Homebrew.
 //
 // The MP4 goes next to the source as "<name>.mp4" and stays there: next time
 // it is played directly, and the picker hides the .mkv behind it. While
@@ -17,6 +17,7 @@ final class Remuxer {
 
     // Audio codecs AVFoundation plays from an MP4 — copied without re-encoding
     private static let copyableAudio: Set<String> = ["aac", "ac3", "eac3", "mp3", "alac"]
+    private static let textSubtitles: Set<String> = ["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"]
 
     enum Failure: Error {
         case noFFmpeg, noSpace, notWritable, failed(String)
@@ -150,8 +151,20 @@ final class Remuxer {
 
         var args = ["-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats",
                     "-fflags", "+genpts", "-i", source.path,
-                    "-map", "0:\(video["index"] as? Int ?? 0)", "-map", "0:a?",
-                    "-c:v", "copy", "-sn", "-dn", "-max_muxing_queue_size", "4096"]
+                    "-map", "0:\(video["index"] as? Int ?? 0)", "-map", "0:a?"]
+        // Text subtitles become mov_text, which AVFoundation reads; bitmap
+        // ones (PGS, VobSub) cannot be converted and are dropped
+        let textSubs = streams.filter {
+            $0["codec_type"] as? String == "subtitle"
+                && Self.textSubtitles.contains($0["codec_name"] as? String ?? "")
+        }
+        for sub in textSubs {
+            args += ["-map", "0:\(sub["index"] as? Int ?? 0)"]
+        }
+        args += ["-c:v", "copy", "-dn", "-max_muxing_queue_size", "4096"]
+        if !textSubs.isEmpty {
+            args += ["-c:s", "mov_text"]
+        }
         let videoCodec = video["codec_name"] as? String ?? "?"
         if videoCodec == "hevc" {
             args += ["-tag:v", "hvc1"]

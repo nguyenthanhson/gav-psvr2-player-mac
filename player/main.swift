@@ -49,6 +49,7 @@ struct Uniforms {
     float4 p5;       // x: passthrough on, y: camera FOV (rad), z: brightness, w: camera mode
     float4 p6;       // x: camera convergence, y: video stereo depth (fractions of frame)
     float4 p7;       // flat screen: half-sizes in tan units (xy), eye disparity (z), background brightness (w)
+    float4 p8;       // subtitles: x on, y center (tan up), zw half-sizes in tan units
 };
 
 constant float FX = 0.3585564;
@@ -157,7 +158,8 @@ fragment float4 fs_main(VSOut in [[stage_in]],
                         texture2d<float> videoCbCr [[texture(2)]],
                         texture2d<float> camL [[texture(3)]],
                         texture2d<float> camR [[texture(4)]],
-                        texture2d<float> env [[texture(5)]]) {
+                        texture2d<float> env [[texture(5)]],
+                        texture2d<float> sub [[texture(6)]]) {
     constexpr sampler smp(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     // Flat screen: the video comes as a mipmapped copy (see Renderer.mipmappedVideo)
     constexpr sampler smpMip(mag_filter::linear, min_filter::linear, mip_filter::linear,
@@ -309,6 +311,26 @@ fragment float4 fs_main(VSOut in [[stage_in]],
             rgb = float3(saturate(g * uni.p5.z));
         } else {
             rgb = float3(0.0);
+        }
+    }
+
+    // Subtitles: a quad fixed in the world (forward direction, under the
+    // middle of the screen), slightly nearer than the flat screen. Same
+    // eye disparity convention as flat_uv; the plate is premultiplied alpha
+    if (uni.p8.x > 0.5) {
+        float aS = local_x * scale[1];
+        float bS = (local_y - 0.0002302693) * scale[1];
+        float subTanX = k3 * aS - k4 * bS;
+        float subTanUp = -(k4 * aS + k3 * bS);
+        float3 sDir = (uni.rot * float4(subTanX, subTanUp, -1.0, 0.0)).xyz;
+        if (sDir.z < -1e-3) {
+            float sx = sDir.x / -sDir.z + (eye == 0 ? -0.0115 : 0.0115);
+            float sy = sDir.y / -sDir.z;
+            float2 suv = float2(sx / (2.0 * uni.p8.z) + 0.5, 0.5 - (sy - uni.p8.y) / (2.0 * uni.p8.w));
+            if (all(suv >= 0.0) && all(suv <= 1.0)) {
+                float4 sc = sub.sample(smp, suv);
+                rgb = rgb * (1.0 - sc.a) + sc.rgb;
+            }
         }
     }
 
@@ -701,6 +723,7 @@ struct Uniforms {
     var p5: SIMD4<Float> // passthrough on, camera FOV (rad), brightness, camera mode
     var p6: SIMD4<Float> // camera convergence, video stereo depth
     var p7: SIMD4<Float> // flat screen: half-sizes in tan units, eye disparity, background brightness
+    var p8: SIMD4<Float> // subtitles: on, center (tan up), half-sizes in tan units
 }
 
 // MARK: - Video
@@ -723,7 +746,10 @@ final class VideoSource {
     private(set) var audioDeviceID: AudioDeviceID?
     private var endObserver: NSObjectProtocol?
     let url: URL
+    let subtitles: SubtitleController
     var onUnsupported: ((String) -> Void)?
+    // The track is tagged hev1 (called on main); AppDelegate offers the retag
+    var onHEV1: (() -> Void)?
     // Format hints found in the track: ProjectionKind, ViewPackingKind,
     // MV-HEVC stereo pair, frame width and height (called on main)
     var onFormatMetadata: ((String?, String?, Bool, Int, Int) -> Void)?
@@ -779,6 +805,7 @@ final class VideoSource {
         item.audioTimePitchAlgorithm = .timeDomain
         output = Self.makeOutput(attempt: 0)
         item.add(output)
+        subtitles = SubtitleController(item: item, url: url)
         player = AVPlayer(playerItem: item)
         player.actionAtItemEnd = .pause
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
@@ -804,6 +831,24 @@ final class VideoSource {
     }
 
     private var saveTimer: Timer?
+
+    // Target of the seek still in flight: currentTime() doesn't move until a
+    // seek lands (slow on 8K), so relative seeks add up from here
+    private(set) var pendingSeek: CMTime?
+    private var seekGeneration = 0
+
+    func seek(to target: CMTime) {
+        pendingSeek = target
+        seekGeneration += 1
+        let generation = seekGeneration
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .positiveInfinity) { [weak self] _ in
+            DispatchQueue.main.async {
+                // A newer seek cancels this one — its target stays in charge
+                guard let self, self.seekGeneration == generation else { return }
+                self.pendingSeek = nil
+            }
+        }
+    }
 
     func savePosition() {
         guard let item = player.currentItem, item.duration.isNumeric else { return }
@@ -873,16 +918,21 @@ final class VideoSource {
 
             // hev1 keeps codec parameters inside the stream — AVFoundation
             // cannot decode that; remuxing to hvc1 (lossless) is needed
-            if codec == "hev1" || !decodable {
-                let hint = codec == "hev1"
+            let isHEV1 = codec == "hev1" // a let: the closure below must not capture the var
+            if isHEV1 || !decodable {
+                let hint = isHEV1
                     ? "hev1 format is not supported by macOS. Remux losslessly:"
                     : "Video track cannot be decoded. Remuxing may help:"
                 print("[video] \(hint)")
                 print("[video]   tools/fix-hev1 \"\(self.url.path)\"")
                 await MainActor.run {
-                    self.onUnsupported?(codec == "hev1"
-                        ? "hev1 format not supported — remux needed (see log)"
-                        : "Video cannot be decoded (see log)")
+                    if isHEV1, let onHEV1 = self.onHEV1 {
+                        onHEV1()
+                    } else {
+                        self.onUnsupported?(isHEV1
+                            ? "hev1 format not supported — remux needed (see log)"
+                            : "Video cannot be decoded (see log)")
+                    }
                 }
             }
         }
@@ -1168,6 +1218,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     let pipeline: MTLRenderPipelineState
     let lutBuffer: MTLBuffer
     let placeholderY: MTLTexture
+    private(set) lazy var subtitleBitmap = SubtitleBitmap(device: device)
     let placeholderCbCr: MTLTexture
     // Environment instead of gray emptiness while no file is open: a 360°
     // equirect panorama from Resources (generated by tools/nebula.swift),
@@ -1175,13 +1226,23 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var envTexture: MTLTexture?
     let tracker = HeadTracker()
     var video: VideoSource?
+    // H key: retag the open file from hev1 to hvc1 (AppDelegate.fixHEV1)
+    var onFixHEV1: (() -> Void)?
     // Every change made while a file is open (keys, Format menu) is a manual
     // choice: remembered per file unless it matches the automatic guess
     var config: PlaybackConfig {
         didSet {
-            guard config != oldValue, let url = video?.url else { return }
+            guard !loadingFormat, config != oldValue, let url = video?.url else { return }
             FormatStore.set(config == detection.config ? nil : config, for: url)
         }
+    }
+    private var loadingFormat = false
+    // For the load path (remembered choice, track metadata): sets the format
+    // without saving or forgetting anything in FormatStore
+    func loadConfig(_ cfg: PlaybackConfig) {
+        loadingFormat = true
+        config = cfg
+        loadingFormat = false
     }
     // What the file name and container metadata suggest for the open file
     var detection = PlaybackConfig.Detection()
@@ -1426,6 +1487,25 @@ final class Renderer: NSObject, MTKViewDelegate {
                      envTexture != nil ? Self.screenSurround : 0)
     }
 
+    // Subtitle plate (Uniforms.p8) and its texture for this frame. The plate
+    // sits in the lower part of the flat screen; for 180°/360° video — about
+    // 23° below the horizon
+    private func subtitleParams(flat: Bool) -> (params: SIMD4<Float>, texture: MTLTexture?) {
+        let off = (params: SIMD4<Float>(0, 0, 1, 1), texture: MTLTexture?.none)
+        var text: String?
+        if let v = video, v.subtitles.selected != nil, !(passthrough?.active ?? false) {
+            text = v.subtitles.currentText(at: v.player.currentTime().seconds)
+        }
+        subtitleBitmap.update(text: text)
+        guard let tex = subtitleBitmap.texture else { return off }
+        var halfW: Float = 0.46
+        let flatP7 = flat ? flatScreenParams(true) : nil
+        if let p7 = flatP7 { halfW = min(halfW, p7.x * 0.95) }
+        let halfH = halfW * Float(SubtitleBitmap.height) / Float(SubtitleBitmap.width)
+        let centerY = flatP7.map { -$0.y + halfH + 0.04 } ?? -0.42
+        return (SIMD4(1, centerY, halfW, halfH), tex)
+    }
+
     // On the flat screen a 1080p…4K frame is squeezed into a few hundred to
     // ~1500 panel pixels, and bilinear sampling of the decoder's texture
     // shimmers. Each new frame is copied into a mipmapped texture (a blit
@@ -1528,7 +1608,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 print("[player] headset off — pausing")
             }
         } else if autoPaused {
-            player.play()
+            player.rate = playbackRate
             autoPaused = false
             print("[player] headset on — resuming")
         }
@@ -1650,6 +1730,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // the shader's video path as a 360° mono BGRA "video"
         let env = video == nil ? envTexture : nil
 
+        let subtitle = subtitleParams(flat: flat)
         var uni = Uniforms(
             rot: rot,
             panelInv: panelInv,
@@ -1680,7 +1761,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 passthrough?.brightness ?? 1.6,
                 Float(passthrough?.source.rawValue ?? 0)),
             p6: SIMD4(passthrough?.convergence ?? 0, env != nil ? 0 : config.depth, 0, 0),
-            p7: flatScreenParams(flat))
+            p7: flatScreenParams(flat),
+            p8: subtitle.params)
 
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&uni, length: MemoryLayout<Uniforms>.stride, index: 0)
@@ -1691,6 +1773,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setFragmentTexture(passthrough?.textureL ?? placeholderY, index: 3)
         enc.setFragmentTexture(passthrough?.textureR ?? placeholderY, index: 4)
         enc.setFragmentTexture(envTexture ?? placeholderY, index: 5)
+        enc.setFragmentTexture(subtitle.texture ?? placeholderY, index: 6)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
         // Ground truth for the pose lookahead: when the frame really hit the
@@ -1807,6 +1890,13 @@ final class PlayerView: MTKView {
         case 9: // V
             r.config.flipV *= -1
             print("[player] vertical flip: \(r.config.flipV < 0 ? "on" : "off")")
+        case 38: // J — subtitles: off → each track in turn
+            guard let v = r.video else { break }
+            let label = v.subtitles.cycle()
+            r.overlay?.showOSD("Subtitles: \(label)")
+            print("[subs] \(label)")
+        case 4: // H — retag an hev1 file after the prompt
+            r.onFixHEV1?()
         case 11: // B — headset camera view
             r.togglePassthrough()
         case 46: // M — camera mode: stereo / mono left / mono right
@@ -1921,33 +2011,15 @@ final class PlayerView: MTKView {
         print("[player] player volume: \(percent)%")
     }
 
-    // Target of the seek in flight. currentTime() does not move until a seek
-    // lands (slow on 8K), so a burst of key presses has to add up from the
-    // previous target, not from the stale position
-    private var pendingSeek: (player: AVPlayer, target: CMTime)?
-    private var seekGeneration = 0
-
+    // Adds up from the target of a seek still in flight, so a burst of key
+    // presses isn't computed from the stale position
     private func seek(by seconds: Double) {
-        guard let p = renderer?.video?.player else { return }
-        let base = pendingSeek.flatMap { $0.player === p ? $0.target : nil } ?? p.currentTime()
-        var t = base.seconds + seconds
-        if let item = p.currentItem, item.duration.isNumeric {
+        guard let v = renderer?.video else { return }
+        var t = (v.pendingSeek ?? v.player.currentTime()).seconds + seconds
+        if let item = v.player.currentItem, item.duration.isNumeric {
             t = min(t, item.duration.seconds)
         }
-        seek(p, to: CMTime(seconds: max(0, t), preferredTimescale: 600))
-    }
-
-    private func seek(_ p: AVPlayer, to target: CMTime) {
-        pendingSeek = (p, target)
-        seekGeneration += 1
-        let generation = seekGeneration
-        p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .positiveInfinity) { [weak self] _ in
-            DispatchQueue.main.async {
-                // A newer seek cancels this one — its target stays in charge
-                guard let self, self.seekGeneration == generation else { return }
-                self.pendingSeek = nil
-            }
-        }
+        v.seek(to: CMTime(seconds: max(0, t), preferredTimescale: 600))
     }
 
     private func togglePause() {
@@ -2037,9 +2109,9 @@ final class PlayerView: MTKView {
         case .cycleProjection: cycleProjection()
         case .cycleStereo: cycleStereo()
         case .seekFraction(let f):
-            guard let p = r.video?.player, let item = p.currentItem,
+            guard let v = r.video, let item = v.player.currentItem,
                   item.duration.isNumeric else { break }
-            seek(p, to: CMTime(seconds: item.duration.seconds * f, preferredTimescale: 600))
+            v.seek(to: CMTime(seconds: item.duration.seconds * f, preferredTimescale: 600))
             print("[player] seek to \(Int(item.duration.seconds * f)) s")
         }
     }
@@ -2084,6 +2156,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusTimer: Timer?
     // MKV being remuxed before playback (one at a time)
     var remuxer: Remuxer?
+    // File waiting for the user's OK to be retagged hev1 → hvc1 (H key)
+    private var hev1Candidate: URL?
     var sweeper: WindowSweeper?
     var usbTimer: Timer?
     private var usbRestarting = false
@@ -2157,6 +2231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onTop ? self?.hideAccessHelper() : self?.showAccessHelper()
         }
         renderer.overlay = overlay
+        renderer.onFixHEV1 = { [weak self] in self?.fixHEV1() }
 
         if vrScreen == nil {
             runningInPreview = true
@@ -2289,7 +2364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         print("[player] Controls: Space pause · R or headset Fn button — recenter · F projection · G stereo · V flip")
-        print("[player]           ←/→ ±15s · ↑/↓ volume · 9/0 brightness · +/- fisheye FOV / screen size · Q quit")
+        print("[player]           ←/→ ±15s · ↑/↓ volume · 9/0 brightness · +/- fisheye FOV / screen size · H fix hev1 · Q quit")
         print("[player]           debug: P prediction · [/] lookahead · T lookahead mode · S scanout · C chromatic")
     }
 
@@ -2418,6 +2493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addRow("File", id: "file", key: "")
         addRow("Position", id: "pos", key: "Space · ←/→")
         addRow("Volume", id: "vol", key: "↑/↓")
+        addRow("Fix hev1 tag", id: "hev1", key: "H")
         addRow("Speed", id: "rate", key: "panel in headset")
         addHeader("Image")
         addRow("Projection", id: "proj", key: "F")
@@ -2505,6 +2581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             set("vol", "—")
         }
         set("rate", String(format: "%g×", r.playbackRate))
+        set("hev1", hev1Candidate != nil ? "press H to retag the file" : "—")
 
         let cfg = r.config
         set("proj", cfg.projection.label)
@@ -2629,6 +2706,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func loadVideo(_ url: URL) {
         guard let renderer else { return }
+        hev1Candidate = nil
         // A new choice replaces an MKV still being prepared
         if let r = remuxer {
             r.cancel()
@@ -2649,6 +2727,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         vs.onUnsupported = { [weak renderer] message in
             renderer?.overlay?.showOSD(message, duration: 8)
         }
+        vs.onHEV1 = { [weak self, weak vs] in
+            guard let self, let vs else { return }
+            self.offerHEV1Fix(for: vs)
+        }
         vs.routeAudioToHeadset()
         // Restore the saved volume
         if let saved = UserDefaults.standard.object(forKey: "volume") as? Float {
@@ -2659,16 +2741,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A format picked by hand earlier beats the automatic guess
         renderer.detection = PlaybackConfig.detect(from: url.lastPathComponent)
         let remembered = FormatStore.config(for: url)
-        renderer.config = remembered ?? renderer.detection.config
+        renderer.loadConfig(remembered ?? renderer.detection.config)
         // Track metadata arrives later and fills in what the name left open
         vs.onFormatMetadata = { [weak renderer, weak vs] projectionKind, viewPacking, multiview, w, h in
             guard let renderer, let vs, renderer.video === vs else { return }
-            let manual = renderer.config != renderer.detection.config
+            // A remembered choice stays manual even when it equals the
+            // name-only guess that metadata is about to change
+            let manual = remembered != nil || renderer.config != renderer.detection.config
             guard renderer.detection.apply(
                 projectionKind: projectionKind, viewPacking: viewPacking, multiview: multiview,
                 width: w, height: h),
                 !manual else { return }
-            renderer.config = renderer.detection.config
+            renderer.loadConfig(renderer.detection.config)
             print("[player] Format from track metadata / frame size: "
                 + "\(renderer.config.projection.label), \(renderer.config.stereo.label)")
         }
@@ -2676,8 +2760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Resume from the last position if the file was watched before
         if let resume = ResumeStore.position(for: url), resume > 15 {
-            vs.player.seek(to: CMTime(seconds: resume, preferredTimescale: 600),
-                           toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
+            vs.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
             let s = Int(resume)
             let ts = s >= 3600
                 ? String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
@@ -2692,6 +2775,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("[player] Projection: \(config.projection.label), \(config.stereo.label)"
             + (config.projection == .fisheye ? ", FOV \(config.fisheyeFovDeg)°" : "")
             + (remembered != nil ? " (remembered manual choice)" : ""))
+    }
+
+    // hev1 files: macOS refuses them, but when the header already has the
+    // parameter sets only the 4-byte tag is wrong. The file is edited only
+    // after the user presses H
+    private func offerHEV1Fix(for vs: VideoSource) {
+        let url = vs.url
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak vs] in
+            let inspection = HEVTag.inspect(url)
+            DispatchQueue.main.async {
+                guard let self, let vs, self.renderer.video === vs else { return }
+                let osd = self.renderer.overlay
+                switch inspection {
+                case .fixable:
+                    self.hev1Candidate = url
+                    print("[hev1] \(url.lastPathComponent): header has VPS/SPS/PPS — press H to retag it hvc1")
+                    osd?.showOSD("hev1 is not supported by macOS — press H to fix it "
+                        + "(changes 4 bytes in the file; undo: tools/tag-hvc1 -r)", duration: 3600)
+                case .needsRemux(let why):
+                    print("[hev1] cannot retag in place: \(why) — tools/fix-hev1 \"\(url.path)\"")
+                    osd?.showOSD("hev1 not supported, header incomplete — remux with tools/fix-hev1 (see log)",
+                                 duration: 8)
+                case .notHev1:
+                    osd?.showOSD("Video cannot be decoded (see log)", duration: 8)
+                case .unreadable(let why):
+                    print("[hev1] \(why)")
+                    osd?.showOSD("hev1 not supported — remux with tools/fix-hev1 (see log)", duration: 8)
+                }
+            }
+        }
+    }
+
+    private func fixHEV1() {
+        guard let url = hev1Candidate, let renderer, renderer.video?.url == url else { return }
+        hev1Candidate = nil
+        renderer.video?.stop() // let go of the file before editing it
+        renderer.overlay?.showOSD("Fixing hev1 tag…", duration: 3600)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try HEVTag.fix(url) }
+            DispatchQueue.main.async {
+                guard let self, let renderer = self.renderer else { return }
+                switch result {
+                case .success:
+                    print("[hev1] \(url.lastPathComponent): retagged hev1 → hvc1")
+                    renderer.overlay?.clearOSD()
+                    self.loadVideo(url)
+                case .failure(let error):
+                    let message = (error as? HEVTag.Failure)?.message ?? "\(error)"
+                    print("[hev1] \(message)")
+                    renderer.overlay?.showOSD(message, duration: 10)
+                }
+            }
+        }
     }
 
     // MKV: remux into an MP4 next to it, then play that. Meanwhile the file

@@ -4,6 +4,14 @@
 # macOS considers the terminal "responsible" and requests permissions on its behalf.
 # The application log is streamed here as well: without a terminal on stdout
 # the player writes it to ~/Library/Logs/PSVR2Player.log (see main.swift).
+# The app doesn't inherit this shell's directory, so make file arguments
+# absolute before changing it (:a keeps symlinks — the player keys resume
+# positions by path)
+args=()
+for arg in "$@"; do
+	[[ -e "$arg" ]] && arg="${arg:a}"
+	args+=("$arg")
+done
 cd "$(dirname "$0")"
 
 APP="$PWD/PSVR2Player.app"
@@ -16,7 +24,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 : > "$LOG"
-open -a "$APP" --args "$@" || exit 1
+open -a "$APP" --args "${args[@]}" || exit 1
 
 # Show the log while the application is running (-F: the player truncates
 # the file on startup)

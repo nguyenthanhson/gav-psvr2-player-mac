@@ -134,7 +134,7 @@ centers the video on your gaze, handy when lying down; double-press — camera
 view) · `B` camera view (`M` stereo/mono, `,`/`.` convergence) ·
 `F` projection · `G` stereo · `V` vertical flip · `,`/`.` stereo depth (pushes
 an uncomfortably close scene away; separate from camera convergence) ·
-`←/→` ±15 s · `↑/↓` volume · `9`/`0` headset brightness ·
+`J` subtitles (off → each track) · `←/→` ±15 s · `↑/↓` volume · `9`/`0` headset brightness ·
 `+/-` fisheye FOV, flat screen size or camera lens angle · `Q` quit.
 Mouse: move — panel · click — select · right-drag — tilt scene ·
 wheel — scroll list. Trackpad: two-finger scroll — list, two-finger
@@ -157,7 +157,8 @@ Debug: `P` pose prediction · `[`/`]` look-ahead bias · `T` measured/fixed look
 - `tools/fix-hev1`, `tools/tag-hvc1` — fix HEVC files tagged `hev1`, which
   AVFoundation refuses to decode: `tag-hvc1` retags the 4 bytes in place when
   the codec parameters are already in the track header; `fix-hev1` remuxes
-  via ffmpeg when they are not
+  via ffmpeg when they are not. The player offers the same retag itself:
+  open such a file, press H when the headset says so
 - `tools/psvr2_probe.c` — USB protocol diagnostics
 
 ## License and acknowledgements
