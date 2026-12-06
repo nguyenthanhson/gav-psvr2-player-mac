@@ -50,21 +50,34 @@ enum SRT {
         return total
     }
 
+    // Compiled once; most cues carry no markup at all, so clean() checks first.
+    private static let htmlTag = try! NSRegularExpression(pattern: "<[^>]+>")
+    private static let assTag = try! NSRegularExpression(pattern: "\\{\\\\[^}]*\\}")
+
+    private static func strip(_ re: NSRegularExpression, from t: String) -> String {
+        re.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: "")
+    }
+
     static func clean(_ text: String) -> String {
         var t = text
         // <i>, <font color=…>, ASS-style {\an8}
-        t = t.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-        t = t.replacingOccurrences(of: "\\{\\\\[^}]*\\}", with: "", options: .regularExpression)
-        for (entity, ch) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")] {
-            t = t.replacingOccurrences(of: entity, with: ch)
+        if t.contains("<") { t = strip(htmlTag, from: t) }
+        if t.contains("{") { t = strip(assTag, from: t) }
+        if t.contains("&") {
+            for (entity, ch) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")] {
+                t = t.replacingOccurrences(of: entity, with: ch)
+            }
         }
         return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func parse(_ data: Data) -> [SubtitleCue] {
-        let text = decode(data)
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        var text = decode(data)
+        // utf8, not contains("\r"): Swift treats "\r\n" as one Character
+        if text.utf8.contains(13) {
+            text = text.replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        }
         var cues: [SubtitleCue] = []
         for block in text.components(separatedBy: "\n\n") {
             let lines = block.split(separator: "\n", omittingEmptySubsequences: false)
@@ -222,8 +235,12 @@ final class SubtitleController: NSObject, AVPlayerItemLegibleOutputPushDelegate 
                 let mid = (lo + hi) / 2
                 if cues[mid].start <= time { lo = mid + 1 } else { hi = mid }
             }
-            let active = cues[max(0, lo - 4)..<lo].filter { $0.end > time }.map(\.text)
-            return active.isEmpty ? nil : active.joined(separator: "\n")
+            // Allocation-free in the common case (between cues / nothing active)
+            var result: String?
+            for cue in cues[max(0, lo - 4)..<lo] where cue.end > time {
+                result = result.map { $0 + "\n" + cue.text } ?? cue.text
+            }
+            return result
         }
         return embeddedText
     }
