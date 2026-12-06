@@ -126,7 +126,11 @@ final class UIOverlay {
     private var osdUntil = 0.0
     private var osdDirty = false
 
-    private var osdActive: Bool { osdUntil > CACurrentMediaTime() }
+    // Long-running status (MKV remux progress): shown whenever no transient
+    // plate is up, so a passing notice can't wipe it
+    private var stickyText: String?
+    private var transientActive: Bool { osdUntil > CACurrentMediaTime() }
+    private var osdActive: Bool { transientActive || stickyText != nil }
 
     // What the shader should show: the panel and/or the OSD plate
     var displayVisible: Bool { active || osdActive }
@@ -135,6 +139,12 @@ final class UIOverlay {
     func clearOSD() {
         osdUntil = 0
         osdText = nil
+        osdDirty = true
+        redrawSoon()
+    }
+
+    func setStickyOSD(_ text: String?) {
+        stickyText = text
         osdDirty = true
         redrawSoon()
     }
@@ -944,7 +954,7 @@ final class UIOverlay {
     }
 
     private func drawOSDIfNeeded(_ ctx: CGContext) {
-        guard osdActive, let text = osdText else { return }
+        guard osdActive, let text = transientActive ? osdText : stickyText else { return }
         // The plate adapts to the text; very long text gets a smaller font
         var fontSize = 34.0
         var textW = Double(NSAttributedString(string: text, attributes: [

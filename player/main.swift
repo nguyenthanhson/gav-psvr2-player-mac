@@ -2610,6 +2610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // Watchdog: foreign windows that land on the headset display are moved to the monitor
+    private var sweeperWarned = Set<String>()
     private func startWindowSweeper(vrScreen: NSScreen) {
         let deskScreen = NSScreen.screens.first { $0 != vrScreen } ?? vrScreen
         guard deskScreen != vrScreen else { return }
@@ -2625,8 +2626,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.renderer.overlay?.showOSD("Window \"\(name)\" moved to the monitor", duration: 4)
                 print("[sweeper] window \"\(name)\" moved from the headset screen to the monitor")
             } else {
-                self?.renderer.overlay?.showOSD(
-                    "Window \"\(name)\" opened on the headset screen (see log)", duration: 6)
+                // Without the Accessibility permission nothing can be moved:
+                // warn once per app, not every 30 s for every window
+                guard let self, self.sweeperWarned.insert(name).inserted else { return }
+                self.renderer?.overlay?.showOSD(
+                    "Window \"\(name)\" opened on the headset screen (see log)", duration: 4)
                 print("[sweeper] Window \"\(name)\" is on the headset screen. For auto-move, grant access:")
                 print("[sweeper] Settings → Privacy & Security → Accessibility → \"+\" → PSVR2Player.app")
             }
@@ -2711,6 +2715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let r = remuxer {
             r.cancel()
             remuxer = nil
+            renderer.overlay?.setStickyOSD(nil)
             renderer.overlay?.clearOSD()
         }
         if Remuxer.handles(url) {
@@ -2847,11 +2852,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let percent = Int(fraction * 100)
             guard percent != shownPercent else { return }
             shownPercent = percent
-            overlay?.showOSD("Preparing MKV for playback… \(percent)%", duration: 3600)
+            overlay?.setStickyOSD("Preparing MKV for playback… \(percent)%")
         }
         r.onFinish = { [weak self, weak r] result in
             guard let self, let r, self.remuxer === r else { return }
             self.remuxer = nil
+            self.renderer?.overlay?.setStickyOSD(nil)
             self.renderer?.overlay?.clearOSD()
             switch result {
             case .success(let mp4):
@@ -2862,7 +2868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         remuxer = r
-        overlay.showOSD("Preparing MKV for playback…", duration: 3600)
+        overlay.setStickyOSD("Preparing MKV for playback…")
         print("[remux] \(url.lastPathComponent) → \(Remuxer.remuxURL(for: url).lastPathComponent)")
         r.start()
     }
