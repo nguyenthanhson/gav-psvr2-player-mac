@@ -222,6 +222,16 @@ static void *status_thread_fn(void *arg)
 	(void)arg;
 	uint8_t buf[1024];
 
+	/* Temporary diagnostics: USB arrival jitter of IMU packets. offset =
+	 * arrival time - VTS time of the packet's last sample (unwrapped); the
+	 * spread above the window minimum is the delivery delay that goes into
+	 * the prediction tail. Window = 1 s (clock drift is negligible) */
+	uint32_t jit_prev_vts = 0;
+	double jit_vts_s = 0, jit_last_arrival = 0, jit_win_start = 0;
+	double jit_min = 1e9, jit_sum = 0, jit_max = 0, jit_gap_max = 0;
+	double jit_offsets[2048];
+	int jit_n = 0, jit_have = 0;
+
 	while (g_running) {
 		int transferred = 0;
 		int ret = libusb_interrupt_transfer(g_dev, STATUS_ENDPOINT, buf, sizeof(buf), &transferred, 500);
@@ -238,9 +248,48 @@ static void *status_thread_fn(void *arg)
 		if (transferred < (int)sizeof(struct status_record_hdr)) {
 			continue;
 		}
+		double arrival = monotonic_s();
 		struct status_record_hdr *hdr = (struct status_record_hdr *)buf;
 
 		int n_imu = (transferred - (int)sizeof(*hdr)) / (int)sizeof(struct imu_usb_record);
+
+		if (n_imu > 0) {
+			struct imu_usb_record last;
+			memcpy(&last, buf + sizeof(*hdr) + (n_imu - 1) * sizeof(last), sizeof(last));
+			if (jit_have) {
+				jit_vts_s += (double)(uint32_t)(last.vts_us - jit_prev_vts) * 1e-6;
+				double gap = arrival - jit_last_arrival;
+				if (gap > jit_gap_max) jit_gap_max = gap;
+			} else {
+				jit_have = 1;
+				jit_win_start = arrival;
+			}
+			jit_prev_vts = last.vts_us;
+			jit_last_arrival = arrival;
+			if (jit_n < 2048) {
+				jit_offsets[jit_n++] = arrival - jit_vts_s;
+			}
+			if (arrival - jit_win_start >= 1.0) {
+				for (int i = 0; i < jit_n; i++) {
+					if (jit_offsets[i] < jit_min) jit_min = jit_offsets[i];
+				}
+				int over1 = 0, over2 = 0;
+				for (int i = 0; i < jit_n; i++) {
+					double d = jit_offsets[i] - jit_min;
+					jit_sum += d;
+					if (d > jit_max) jit_max = d;
+					if (d > 0.001) over1++;
+					if (d > 0.002) over2++;
+				}
+				fprintf(stderr, "[imu] usb jitter: avg %.2f max %.2f ms, >1ms %d >2ms %d of %d packets, longest gap %.2f ms\n",
+				        jit_n ? jit_sum / jit_n * 1e3 : 0.0, jit_max * 1e3, over1, over2, jit_n,
+				        jit_gap_max * 1e3);
+				jit_n = 0;
+				jit_sum = jit_max = jit_gap_max = 0;
+				jit_min = 1e9;
+				jit_win_start = arrival;
+			}
+		}
 
 		pthread_mutex_lock(&g_lock);
 		g_proximity = hdr->prox_sensor_flag;
