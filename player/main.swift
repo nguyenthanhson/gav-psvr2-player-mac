@@ -2223,6 +2223,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.renderer = renderer
         overlay.captureEnabled = vrScreen != nil
         let primaryHeight = NSScreen.screens[0].frame.height
+        overlay.vrFrameCG = vrScreen == nil ? nil : CGRect(
+            x: screen.frame.minX, y: primaryHeight - screen.frame.maxY,
+            width: screen.frame.width, height: screen.frame.height)
         overlay.warpPoint = CGPoint(x: screen.frame.midX, y: primaryHeight - screen.frame.midY)
         overlay.onOpenFile = { [weak self] url in
             self?.loadVideo(url)

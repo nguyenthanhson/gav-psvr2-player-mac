@@ -68,6 +68,11 @@ final class UIOverlay {
 
     // Where to teleport the real cursor on capture (headset screen center, CG coordinates)
     var warpPoint: CGPoint?
+    // Headset display in CG coordinates: the system cursor is hidden while it
+    // is over it with the panel closed (nothing to click, and it shows in the
+    // headset as a stray arrow)
+    var vrFrameCG: CGRect?
+    private var strayCursorHidden = false
     var captureEnabled = true
 
     weak var renderer: Renderer?
@@ -442,6 +447,7 @@ final class UIOverlay {
 
     // Called every frame from the render loop
     func tick() {
+        updateStrayCursor()
         let (dx, dy) = CGGetLastMouseDelta()
         let moved = dx != 0 || dy != 0
         // While the right button is held, the mouse rotates the scene: don't
@@ -565,8 +571,23 @@ final class UIOverlay {
         }
     }
 
+    private func updateStrayCursor() {
+        var wantHidden = false
+        if captureEnabled, hmdWorn, !mouseCaptured, NSApp.isActive,
+           let frame = vrFrameCG, let pos = CGEvent(source: nil)?.location {
+            wantHidden = frame.contains(pos)
+        }
+        guard wantHidden != strayCursorHidden else { return }
+        strayCursorHidden = wantHidden
+        if wantHidden { NSCursor.hide() } else { NSCursor.unhide() }
+    }
+
     private func captureMouse() {
         guard captureEnabled, hmdWorn, !mouseCaptured else { return }
+        if strayCursorHidden {
+            strayCursorHidden = false
+            NSCursor.unhide()
+        }
         mouseCaptured = true
         savedMousePos = CGEvent(source: nil)?.location
         if let warp = warpPoint {
