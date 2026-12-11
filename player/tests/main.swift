@@ -194,6 +194,47 @@ reporter.close(position: 103, duration: 600, now: 91)
 ActivityReporter.drain(timeout: 5)
 check(stalled.saves.reduce(0) { $0 + $1.duration } == 4, "paused time and a second close add nothing")
 
+// MARK: - Browser state and panel layout
+
+var b = StashBrowser()
+check(b.tab == .recent && b.listing == .recent, "starts on Recent")
+b.page(by: -1, total: 100); check(b.gridPage == 1, "no page 0")
+b.page(by: 99, total: 17); check(b.gridPage == 3, "17 scenes are 3 pages")
+b.page(by: 1, total: 0); check(b.gridPage == 1, "empty result is one page")
+b.select(.random, newSeed: 7); b.page(by: 1, total: 100)
+check(b.listing == .random(seed: 7) && b.gridPage == 2, "seed kept while paging")
+let before = b.generation; b.select(.random, newSeed: 9)
+check(b.seed == 9 && b.gridPage == 1 && b.generation != before, "reclick reshuffles, old replies are stale")
+b.page(by: 2, total: 24); check(b.clamp(total: 8) && b.gridPage == 1, "library shrank")
+check(!b.clamp(total: 8), "already in range")
+b.select(.recent, newSeed: 11); b.select(.random, newSeed: 12)
+check(b.seed == 12, "coming back to Random from another tab takes the new seed")
+
+b.select(.performers, newSeed: 1)
+check(b.listing == nil && b.nameKind == .performers, "a name list has no scene listing")
+b.page(by: 1, total: 40); check(b.listPage == 2, "18 names per page")
+b.page(by: 5, total: 40); check(b.listPage == 3, "40 names are 3 pages")
+b.open(StashName(id: "4", name: "P", count: 20))
+check(b.listing == .by(.performers, id: "4") && b.gridPage == 1, "name opens its scenes")
+b.page(by: 1, total: 20); b.back()
+check(b.listing == nil && b.selected == nil && b.listPage == 3, "back to the same list page")
+check(StashBrowser.pageCount(total: 17, perPage: 8) == 3 && StashBrowser.pageCount(total: 0, perPage: 8) == 1,
+      "page count")
+
+let panel = CGRect(x: 0, y: 0, width: 1024, height: 512)
+let bottom = [StashLayout.files, StashLayout.back, StashLayout.prev, StashLayout.pageLabel,
+              StashLayout.next, StashLayout.close]
+let all = StashLayout.tabs + StashLayout.tiles + StashLayout.titles + bottom
+check(StashLayout.tabs.count == 5 && StashLayout.tiles.count == 8 && StashLayout.titles.count == 8
+      && StashLayout.names.count == 18, "element counts")
+check((all + StashLayout.names).allSatisfy { panel.contains($0) }, "inside the panel")
+func disjoint(_ rects: [CGRect]) -> Bool {
+    rects.indices.allSatisfy { i in rects.indices.allSatisfy { j in i == j || !rects[i].intersects(rects[j]) } }
+}
+check(disjoint(all), "tabs, tiles, titles and buttons don't overlap")
+check(disjoint(StashLayout.tabs + StashLayout.names + bottom), "name list doesn't overlap")
+check(StashLayout.tiles[0].minY > StashLayout.tiles[4].minY, "first row is on top")
+
 // MARK: - Per-video stores
 
 let suite = "psvr2player.tests"

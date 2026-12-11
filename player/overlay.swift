@@ -31,12 +31,14 @@ final class UIOverlay {
     static let marginU = 0.05
     static let marginV = 0.10
 
-    private enum PanelMode { case controls, picker, format }
+    private enum PanelMode { case controls, picker, format, stash }
 
     private enum ButtonAction {
         case ui(UIAction)
         case pickerEntry(Int)
         case pickerUp, pickerDown, pickerCancel, pickerDrives
+        case showStash
+        case stash(Int) // element of StashView
         case stopVideo // close the file and return to the list
         case timeline
         // "Format" submenu: explicit selection instead of cycling
@@ -75,6 +77,7 @@ final class UIOverlay {
 
     weak var renderer: Renderer?
     var onOpenFile: ((URL) -> Void)?
+    var onOpenScene: ((StashScene) -> Void)?
     // true — window on top of everything (normal mode), false — lower it
     // so the system access dialog doesn't end up under our window
     var onWindowLevelRequest: ((Bool) -> Void)?
@@ -87,6 +90,28 @@ final class UIOverlay {
     private let pickerRows = 6
     // mkv is remuxed to an MP4 next to it on open (see Remuxer)
     private let videoExtensions: Set<String> = ["mp4", "m4v", "mov", "mkv"]
+
+    // The Stash page; nil until a server is set. Lives as long as the panel,
+    // so its tab and page survive playback
+    private lazy var stashView: StashView? = StashConfig.server.map { server in
+        let view = StashView(client: StashClient(server: server))
+        view.onChange = { [weak self] in
+            guard let self, self.mode == .stash else { return }
+            self.buildStashButtons()
+            self.redrawSoon()
+        }
+        view.onOpenScene = { [weak self] scene in
+            // The page stays up until the video is ready (or turns out unplayable)
+            self?.showOSD("Opening…", duration: 2)
+            self?.onOpenScene?(scene)
+        }
+        view.onFiles = { [weak self] in
+            self?.stashView?.disappear()
+            self?.openPicker()
+        }
+        view.onClose = { [weak self] in self?.closeList() }
+        return view
+    }
 
     // Thumbnails and metadata of video files for the list
     private let metaCache = VideoMetaCache()
@@ -267,16 +292,62 @@ final class UIOverlay {
         if source.isLocal {
             currentFile = source.url
         }
-        // Opened from outside (Finder, Dock) while the file list was showing
-        if mode == .picker {
-            mode = .controls
-            buildControlButtons()
-            metaCache.cancelPending()
-            redrawSoon()
+        // Opened from outside (Finder, Dock) while a list was showing
+        if mode == .picker || mode == .stash {
+            showControls()
+        }
+    }
+
+    private func showControls() {
+        if mode == .stash {
+            stashView?.disappear()
+        }
+        mode = .controls
+        buildControlButtons()
+        metaCache.cancelPending()
+        redrawSoon()
+    }
+
+    // "Cancel"/"Close": back to the controls, if there is a video to control
+    private func closeList() {
+        if renderer?.video != nil {
+            showControls()
+        }
+    }
+
+    // Whichever list was used last
+    func openBrowser() {
+        if UserDefaults.standard.string(forKey: "lastBrowser") == "stash" {
+            openStash()
+        } else {
+            openPicker()
+        }
+    }
+
+    func openStash() {
+        guard let view = stashView else {
+            openPicker()
+            return
+        }
+        UserDefaults.standard.set("stash", forKey: "lastBrowser")
+        mode = .stash
+        metaCache.cancelPending()
+        view.appear()
+        buildStashButtons()
+        if !active {
+            show()
+        }
+        redrawSoon()
+    }
+
+    private func buildStashButtons() {
+        buttons = (stashView?.rects ?? []).enumerated().map { i, rect in
+            Button(rect: rect, label: { "" }, action: .stash(i))
         }
     }
 
     func openPicker(startDir: URL? = nil) {
+        UserDefaults.standard.set("files", forKey: "lastBrowser")
         mode = .picker
         var dir = startDir
         if dir == nil, let current = currentFile {
@@ -405,14 +476,17 @@ final class UIOverlay {
                 highlighted: isCurrent))
         }
 
-        let bw = (w - 3 * gap) / 4
         let by = 10.0, bh = 56.0
-        let bottom: [(String, ButtonAction)] = [
+        var bottom: [(String, ButtonAction)] = [
             ("▲", .pickerUp),
             ("▼", .pickerDown),
             ("💾 Drives", .pickerDrives),
             ("Cancel", .pickerCancel),
         ]
+        if StashConfig.server != nil {
+            bottom.insert(("Stash", .showStash), at: 3)
+        }
+        let bw = (w - Double(bottom.count - 1) * gap) / Double(bottom.count)
         for (i, item) in bottom.enumerated() {
             buttons.append(Button(
                 rect: CGRect(x: x0 + Double(i) * (bw + gap), y: by, width: bw, height: bh),
@@ -436,6 +510,11 @@ final class UIOverlay {
     }
 
     func scrollPicker(rows: Int) {
+        if mode == .stash {
+            markActivity()
+            stashView?.scroll(rows > 0 ? 1 : -1)
+            return
+        }
         guard mode == .picker else { return }
         markActivity()
         pickerScroll = max(0, min(max(0, pickerEntries.count - pickerRows), pickerScroll + rows))
@@ -510,8 +589,8 @@ final class UIOverlay {
         // the file list on screen ourselves
         if !active && hmdWorn && NSApp.isActive && renderer?.video == nil
             && renderer?.passthrough?.active != true {
-            if mode != .picker {
-                openPicker()
+            if mode != .picker && mode != .stash {
+                openBrowser()
             } else {
                 show()
             }
@@ -534,7 +613,7 @@ final class UIOverlay {
 
         // While RMB is held, the file picker is open or the timeline is being
         // dragged — auto-hide doesn't tick
-        if rightHeld || mode == .picker || scrubbing {
+        if rightHeld || mode == .picker || mode == .stash || scrubbing {
             lastActivity = CACurrentMediaTime()
             if rightHeld {
                 return
@@ -648,7 +727,7 @@ final class UIOverlay {
             // Click outside buttons (or on the margin around the panel) hides
             // the panel. Without an open video keep the file list: behind it
             // is an empty scene
-            if renderer?.video != nil || mode != .picker {
+            if renderer?.video != nil || (mode != .picker && mode != .stash) {
                 hide()
             }
             return nil
@@ -682,12 +761,12 @@ final class UIOverlay {
             loadDir(URL(fileURLWithPath: "/Volumes"))
             redrawSoon()
         case .pickerCancel:
-            if renderer?.video != nil {
-                mode = .controls
-                buildControlButtons()
-                metaCache.cancelPending()
-                redrawSoon()
-            }
+            closeList()
+        case .showStash:
+            openStash()
+        case .stash(let i):
+            stashView?.click(i)
+            redrawSoon()
         case .stopVideo:
             renderer?.stopVideo() // opens the file list itself
         case .showFormat:
@@ -828,7 +907,11 @@ final class UIOverlay {
         ctx.setFillColor(CGColor(red: 0.07, green: 0.08, blue: 0.10, alpha: 0.85))
         ctx.fillPath()
 
-        for (i, b) in buttons.enumerated() {
+        if mode == .stash {
+            stashView?.draw(ctx, hovered: lastHovered)
+        }
+
+        for (i, b) in buttons.enumerated() where mode != .stash {
             let hovered = i == lastHovered
             if case .timeline = b.action {
                 drawTimeline(ctx, rect: b.rect, showPreview: hovered || scrubbing)
@@ -875,6 +958,8 @@ final class UIOverlay {
             let shown = path.count > 52 ? "…" + path.suffix(51) : path
             drawText(loading ? "Reading… " + shown : shown,
                      in: topRect, size: 26, color: NSColor(white: 0.75, alpha: 1))
+        case .stash:
+            break // the tabs are the header
         case .format:
             drawText("Playback format", in: topRect, size: 30,
                      color: NSColor(white: 0.92, alpha: 1))

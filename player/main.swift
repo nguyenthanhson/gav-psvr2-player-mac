@@ -1628,7 +1628,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         autoPaused = false
         pausedByPassthrough = false
         print("[player] stop — file closed")
-        overlay?.openPicker()
+        // Back to where the video was picked from
+        if v.source.isLocal {
+            overlay?.openPicker()
+        } else {
+            overlay?.openStash()
+        }
     }
 
     // Anchor the panel in front of the current gaze (keeping the horizon)
@@ -2304,6 +2309,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.onOpenFile = { [weak self] url in
             self?.loadVideo(url)
         }
+        overlay.onOpenScene = { [weak self] scene in
+            self?.openScene(scene)
+        }
         overlay.onWindowLevelRequest = { [weak self] onTop in
             onTop ? self?.hideAccessHelper() : self?.showAccessHelper()
         }
@@ -2441,7 +2449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // No file — open the picker in the headset right away
         if videoURL == nil && startSceneID == nil {
-            overlay.openPicker()
+            overlay.openBrowser()
         }
 
         print("[player] Controls: Space pause · R or headset Fn button — recenter · F projection · G stereo · V flip")
@@ -3000,11 +3008,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // another file cancels
     private func remux(_ url: URL) {
         guard let renderer, let overlay = renderer.overlay else { return }
+        let wasLocal = renderer.video?.source.isLocal
         overlay.setCurrentSource(.local(url))
         if renderer.video != nil {
-            renderer.stopVideo() // opens the list itself
-        } else {
-            overlay.openPicker()
+            renderer.stopVideo() // opens the list it was picked from
+        }
+        if wasLocal != true {
+            overlay.openPicker() // the file list, at the MKV's folder
         }
         let r = Remuxer(source: url)
         var shownPercent = -1

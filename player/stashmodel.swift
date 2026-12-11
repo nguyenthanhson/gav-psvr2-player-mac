@@ -220,3 +220,122 @@ enum StashParse {
             stream: stream)
     }
 }
+
+// MARK: - Browser state
+
+enum StashTab: CaseIterable {
+    case recent, random, performers, studios, tags
+
+    var title: String {
+        switch self {
+        case .recent: return "Recent"
+        case .random: return "Random"
+        case .performers: return "Performers"
+        case .studios: return "Studios"
+        case .tags: return "Tags"
+        }
+    }
+}
+
+// What the Stash view shows. Kept while a video plays, so Stop comes back to it
+struct StashBrowser {
+    private(set) var tab = StashTab.recent
+    private(set) var selected: StashName?
+    private(set) var listPage = 1
+    private(set) var gridPage = 1
+    private(set) var seed = 0
+    // Changes with what is shown: replies to older requests are dropped
+    private(set) var generation = 0
+
+    var nameKind: StashNameKind? {
+        switch tab {
+        case .performers: return .performers
+        case .studios: return .studios
+        case .tags: return .tags
+        case .recent, .random: return nil
+        }
+    }
+
+    // nil — a list of names is showing
+    var listing: SceneListing? {
+        switch tab {
+        case .recent: return .recent
+        case .random: return .random(seed: seed)
+        default:
+            guard let kind = nameKind, let selected else { return nil }
+            return .by(kind, id: selected.id)
+        }
+    }
+
+    var page: Int { listing == nil ? listPage : gridPage }
+    var perPage: Int { listing == nil ? StashQuery.namesPerPage : StashQuery.scenesPerPage }
+
+    static func pageCount(total: Int, perPage: Int) -> Int {
+        max(1, (total + perPage - 1) / perPage)
+    }
+
+    // Choosing Random (again) reshuffles
+    mutating func select(_ tab: StashTab, newSeed: Int) {
+        self.tab = tab
+        if tab == .random { seed = newSeed }
+        selected = nil
+        listPage = 1
+        gridPage = 1
+        generation += 1
+    }
+
+    mutating func open(_ name: StashName) {
+        selected = name
+        gridPage = 1
+        generation += 1
+    }
+
+    mutating func back() {
+        selected = nil
+        generation += 1
+    }
+
+    // total: the server's count
+    mutating func page(by delta: Int, total: Int) {
+        move(to: page + delta, total: total)
+    }
+
+    // True if the current page was past the end (the library shrank): reload
+    mutating func clamp(total: Int) -> Bool {
+        move(to: page, total: total)
+    }
+
+    @discardableResult
+    private mutating func move(to wanted: Int, total: Int) -> Bool {
+        let target = min(max(1, wanted), Self.pageCount(total: total, perPage: perPage))
+        guard target != page else { return false }
+        if listing == nil {
+            listPage = target
+        } else {
+            gridPage = target
+        }
+        generation += 1
+        return true
+    }
+}
+
+// MARK: - Panel layout
+
+// CG coordinates (origin bottom-left) in the 1024×512 panel texture
+enum StashLayout {
+    // Given from the top, as drawn
+    private static func rect(_ x: Double, _ top: Double, _ width: Double, _ height: Double) -> CGRect {
+        CGRect(x: x, y: 512 - top - height, width: width, height: height)
+    }
+
+    static let tabs = (0..<5).map { rect(20 + Double($0) * 198, 16, 190, 52) }
+    static let tiles = (0..<8).map { rect(20 + Double($0 % 4) * 248, 84 + Double($0 / 4) * 180, 240, 136) }
+    static let titles = (0..<8).map { rect(20 + Double($0 % 4) * 248, 222 + Double($0 / 4) * 180, 240, 28) }
+    static let names = (0..<18).map { rect(20 + Double($0 % 3) * 332, 84 + Double($0 / 3) * 58, 320, 52) }
+    static let files = rect(20, 446, 200, 50)
+    static let back = rect(232, 446, 110, 50)
+    static let prev = rect(352, 446, 70, 50)
+    static let pageLabel = rect(430, 446, 164, 50)
+    static let next = rect(602, 446, 70, 50)
+    static let close = rect(804, 446, 200, 50)
+}
