@@ -83,21 +83,16 @@ final class VideoMetaCache {
 // MARK: - Playback position memory
 
 enum ResumeStore {
-    private static let key = "resumePositions"
+    private static var store = KeyedStore<Double>(name: "resumePositions")
 
-    // In-memory cache: position() is called from list drawing every frame,
-    // and reading the plist from UserDefaults each time is costly
-    private static var cache: [String: Double] =
-        (UserDefaults.standard.dictionary(forKey: key) as? [String: Double]) ?? [:]
-
-    static func position(for url: URL) -> Double? {
-        cache[url.path]
+    // video: MediaSource.persistenceKey (the path for a local file)
+    static func position(for video: String) -> Double? {
+        store[video]
     }
 
     // nil — remove the entry (file watched to the end)
-    static func set(_ pos: Double?, for url: URL) {
-        cache[url.path] = pos
-        UserDefaults.standard.set(cache, forKey: key)
+    static func set(_ pos: Double?, for video: String) {
+        store[video] = pos
     }
 }
 
@@ -107,13 +102,10 @@ enum ResumeStore {
 // fisheye FOV, flip, depth). Takes priority over PlaybackConfig.detect the
 // next time the file is opened
 enum FormatStore {
-    private static let key = "fileFormats"
+    private static var store = KeyedStore<[String: Double]>(name: "fileFormats")
 
-    private static var cache: [String: [String: Double]] =
-        (UserDefaults.standard.dictionary(forKey: key) as? [String: [String: Double]]) ?? [:]
-
-    static func config(for url: URL) -> PlaybackConfig? {
-        guard let e = cache[url.path],
+    static func config(for video: String) -> PlaybackConfig? {
+        guard let e = store[video],
               let projection = e["projection"].flatMap({ Projection(rawValue: Int32($0)) }),
               let stereo = e["stereo"].flatMap({ StereoLayout(rawValue: Int32($0)) }) else { return nil }
         var cfg = PlaybackConfig()
@@ -126,7 +118,7 @@ enum FormatStore {
     }
 
     // nil — forget the entry (the format is back to what detection gives)
-    static func set(_ cfg: PlaybackConfig?, for url: URL) {
+    static func set(_ cfg: PlaybackConfig?, for video: String) {
         if let cfg {
             let entry: [String: Double] = [
                 "projection": Double(cfg.projection.rawValue),
@@ -135,10 +127,9 @@ enum FormatStore {
                 "flip": Double(cfg.flipV),
                 "depth": Double(cfg.depth),
             ]
-            cache[url.path] = entry
+            store[video] = entry
         } else {
-            cache[url.path] = nil
+            store[video] = nil
         }
-        UserDefaults.standard.set(cache, forKey: key)
     }
 }

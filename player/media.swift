@@ -40,3 +40,25 @@ struct MediaSource: Equatable {
         }
     }
 }
+
+// A dictionary kept under one UserDefaults key, one entry per video
+// (MediaSource.persistenceKey). Cached: the picker reads it on every redraw
+struct KeyedStore<Value> {
+    private let name: String
+    private let defaults: UserDefaults
+    private var cache: [String: Value]
+
+    init(name: String, defaults: UserDefaults = .standard) {
+        self.name = name
+        self.defaults = defaults
+        cache = defaults.dictionary(forKey: name) as? [String: Value] ?? [:]
+    }
+
+    subscript(video: String) -> Value? {
+        get { cache[video] }
+        set {
+            cache[video] = newValue
+            defaults.set(cache, forKey: name)
+        }
+    }
+}

@@ -261,9 +261,12 @@ final class UIOverlay {
 
     // MARK: - Buttons: file picker mode
 
-    // File opened from a command-line argument
-    func setCurrentFile(_ url: URL) {
-        currentFile = url
+    // What is playing now (picked here or opened from outside). Only a local
+    // file moves the list's highlight and start folder
+    func setCurrentSource(_ source: MediaSource) {
+        if source.isLocal {
+            currentFile = source.url
+        }
         // Opened from outside (Finder, Dock) while the file list was showing
         if mode == .picker {
             mode = .controls
@@ -941,7 +944,7 @@ final class UIOverlay {
             ctx.fill(thumbRect)
             drawText("🎬", in: thumbRect, size: 22, color: .white)
         }
-        if let pos = ResumeStore.position(for: entry.url),
+        if let pos = ResumeStore.position(for: entry.url.path),
            let d = meta?.durationS, d > 0 {
             let frac = max(0, min(1, pos / d))
             ctx.setFillColor(CGColor(red: 0.36, green: 0.42, blue: 0.95, alpha: 1))

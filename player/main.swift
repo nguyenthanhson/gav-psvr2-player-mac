@@ -745,7 +745,7 @@ final class VideoSource {
     private(set) var isBGRA = false
     private(set) var audioDeviceID: AudioDeviceID?
     private var endObserver: NSObjectProtocol?
-    let url: URL
+    let source: MediaSource
     let subtitles: SubtitleController
     var onUnsupported: ((String) -> Void)?
     // The track is tagged hev1 (called on main); AppDelegate offers the retag
@@ -798,14 +798,15 @@ final class VideoSource {
         .attributes(nil),
     ]
 
-    init(url: URL, device: MTLDevice) {
-        self.url = url
-        let item = AVPlayerItem(url: url)
+    // asset: a prepared one when the bytes don't come straight from source.url
+    init(source: MediaSource, device: MTLDevice, asset: AVURLAsset? = nil) {
+        self.source = source
+        let item = AVPlayerItem(asset: asset ?? AVURLAsset(url: source.url))
         // Without pitch correction, audio at rates ≠ 1× turns into a squeak
         item.audioTimePitchAlgorithm = .timeDomain
         output = Self.makeOutput(attempt: 0)
         item.add(output)
-        subtitles = SubtitleController(item: item, url: url)
+        subtitles = SubtitleController(item: item, sidecarsFor: source.isLocal ? source.url : nil)
         player = AVPlayer(playerItem: item)
         player.actionAtItemEnd = .pause
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
@@ -819,8 +820,8 @@ final class VideoSource {
         ) { [weak self] _ in
             self?.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
             print("[player] end of file")
-            if let self {
-                ResumeStore.set(nil, for: self.url) // watched to the end — restart
+            if let self, self.source.isLocal {
+                ResumeStore.set(nil, for: self.source.persistenceKey) // watched to the end — restart
             }
         }
 
@@ -851,14 +852,15 @@ final class VideoSource {
     }
 
     func savePosition() {
-        guard let item = player.currentItem, item.duration.isNumeric else { return }
+        // Stash keeps the position of its own scenes
+        guard source.isLocal, let item = player.currentItem, item.duration.isNumeric else { return }
         let t = player.currentTime().seconds
         let d = item.duration.seconds
         guard t.isFinite, d > 60 else { return } // don't remember short clips
         if t > 15 && t < d - 30 {
-            ResumeStore.set(t, for: url)
+            ResumeStore.set(t, for: source.persistenceKey)
         } else if t >= d - 30 {
-            ResumeStore.set(nil, for: url)
+            ResumeStore.set(nil, for: source.persistenceKey)
         }
     }
 
@@ -924,7 +926,9 @@ final class VideoSource {
                     ? "hev1 format is not supported by macOS. Remux losslessly:"
                     : "Video track cannot be decoded. Remuxing may help:"
                 print("[video] \(hint)")
-                print("[video]   tools/fix-hev1 \"\(self.url.path)\"")
+                if self.source.isLocal {
+                    print("[video]   tools/fix-hev1 \"\(self.source.url.path)\"")
+                }
                 await MainActor.run {
                     if isHEV1, let onHEV1 = self.onHEV1 {
                         onHEV1()
@@ -955,7 +959,7 @@ final class VideoSource {
         stop()
         // Diagnostics: if this line doesn't appear when switching files,
         // something is holding on to the old source
-        print("[video] source released: \(url.lastPathComponent)")
+        print("[video] source released: \(source.displayName)")
     }
 
     func routeAudioToHeadset() {
@@ -1232,8 +1236,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     // choice: remembered per file unless it matches the automatic guess
     var config: PlaybackConfig {
         didSet {
-            guard !loadingFormat, config != oldValue, let url = video?.url else { return }
-            FormatStore.set(config == detection.config ? nil : config, for: url)
+            guard !loadingFormat, config != oldValue, let key = video?.source.persistenceKey else { return }
+            FormatStore.set(config == detection.config ? nil : config, for: key)
         }
     }
     private var loadingFormat = false
@@ -2180,7 +2184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         // AppKit also reports the command-line argument this way
-        guard url.standardizedFileURL != renderer.video?.url.standardizedFileURL else { return }
+        guard url.standardizedFileURL != renderer.video?.source.url.standardizedFileURL else { return }
         print("[player] open request: \(url.path)")
         loadVideo(url)
     }
@@ -2576,7 +2580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if let v = r.video {
-            set("file", v.url.lastPathComponent)
+            set("file", v.source.displayName)
             var pos = "--:--", dur = "--:--"
             if let item = v.player.currentItem, item.duration.isNumeric {
                 pos = Self.timeText(v.player.currentTime().seconds)
@@ -2719,16 +2723,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // A new choice replaces an MKV still being prepared
+    private func cancelRemux() {
+        guard let r = remuxer else { return }
+        r.cancel()
+        remuxer = nil
+        renderer?.overlay?.setStickyOSD(nil)
+        renderer?.overlay?.clearOSD()
+    }
+
+    // A local file
     func loadVideo(_ url: URL) {
-        guard let renderer else { return }
-        hev1Candidate = nil
-        // A new choice replaces an MKV still being prepared
-        if let r = remuxer {
-            r.cancel()
-            remuxer = nil
-            renderer.overlay?.setStickyOSD(nil)
-            renderer.overlay?.clearOSD()
-        }
+        guard renderer != nil else { return }
+        cancelRemux()
         if Remuxer.handles(url) {
             if let mp4 = Remuxer.existingRemux(for: url) {
                 print("[remux] \(url.lastPathComponent): playing its MP4 copy")
@@ -2738,14 +2745,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        play(.local(url), resumeAt: ResumeStore.position(for: url.path))
+    }
+
+    func play(_ source: MediaSource, asset: AVURLAsset? = nil, resumeAt: Double?) {
+        guard let renderer else { return }
+        hev1Candidate = nil
+        cancelRemux()
         renderer.video?.stop()
-        let vs = VideoSource(url: url, device: renderer.device)
+        let vs = VideoSource(source: source, device: renderer.device, asset: asset)
         vs.onUnsupported = { [weak renderer] message in
             renderer?.overlay?.showOSD(message, duration: 8)
         }
-        vs.onHEV1 = { [weak self, weak vs] in
-            guard let self, let vs else { return }
-            self.offerHEV1Fix(for: vs)
+        // The H-key retag edits the file: only for files on this Mac
+        if source.isLocal {
+            vs.onHEV1 = { [weak self, weak vs] in
+                guard let self, let vs else { return }
+                self.offerHEV1Fix(for: vs)
+            }
         }
         vs.routeAudioToHeadset()
         // Restore the saved volume
@@ -2753,10 +2770,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             vs.player.volume = max(0, min(1, saved))
         }
         renderer.video = vs
-        renderer.overlay?.setCurrentFile(url)
+        renderer.overlay?.setCurrentSource(source)
         // A format picked by hand earlier beats the automatic guess
-        renderer.detection = PlaybackConfig.detect(from: url.lastPathComponent)
-        let remembered = FormatStore.config(for: url)
+        renderer.detection = PlaybackConfig.detect(from: source.displayName)
+        let remembered = FormatStore.config(for: source.persistenceKey)
         renderer.loadConfig(remembered ?? renderer.detection.config)
         // Track metadata arrives later and fills in what the name left open
         vs.onFormatMetadata = { [weak renderer, weak vs] projectionKind, viewPacking, multiview, w, h in
@@ -2775,7 +2792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         renderer.playbackRate = 1.0 // rate is situational; a new file starts at 1×
 
         // Resume from the last position if the file was watched before
-        if let resume = ResumeStore.position(for: url), resume > 15 {
+        if let resume = resumeAt, resume > 15 {
             vs.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
             let s = Int(resume)
             let ts = s >= 3600
@@ -2787,7 +2804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         vs.player.rate = renderer.playbackRate
         let config = renderer.config
-        print("[player] File: \(url.lastPathComponent)")
+        print("[player] File: \(source.displayName)")
         print("[player] Projection: \(config.projection.label), \(config.stereo.label)"
             + (config.projection == .fisheye ? ", FOV \(config.fisheyeFovDeg)°" : "")
             + (remembered != nil ? " (remembered manual choice)" : ""))
@@ -2797,7 +2814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // parameter sets only the 4-byte tag is wrong. The file is edited only
     // after the user presses H
     private func offerHEV1Fix(for vs: VideoSource) {
-        let url = vs.url
+        let url = vs.source.url
         DispatchQueue.global(qos: .userInitiated).async { [weak self, weak vs] in
             let inspection = HEVTag.inspect(url)
             DispatchQueue.main.async {
@@ -2824,7 +2841,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func fixHEV1() {
-        guard let url = hev1Candidate, let renderer, renderer.video?.url == url else { return }
+        guard let url = hev1Candidate, let renderer, renderer.video?.source.url == url else { return }
         hev1Candidate = nil
         renderer.video?.stop() // let go of the file before editing it
         renderer.overlay?.showOSD("Fixing hev1 tag…", duration: 3600)
@@ -2851,7 +2868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // another file cancels
     private func remux(_ url: URL) {
         guard let renderer, let overlay = renderer.overlay else { return }
-        overlay.setCurrentFile(url)
+        overlay.setCurrentSource(.local(url))
         if renderer.video != nil {
             renderer.stopVideo() // opens the list itself
         } else {

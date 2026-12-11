@@ -122,7 +122,8 @@ final class SubtitleController: NSObject, AVPlayerItemLegibleOutputPushDelegate 
 
     private static let defaultsKey = "subtitleChoice" // label of the last choice, "" = off
 
-    init(item: AVPlayerItem, url: URL) {
+    // url: the local video file to look for sidecar .srt next to; nil — a stream
+    init(item: AVPlayerItem, sidecarsFor url: URL?) {
         self.item = item
         super.init()
         let output = AVPlayerItemLegibleOutput(mediaSubtypesForNativeRepresentation: [])
@@ -132,7 +133,7 @@ final class SubtitleController: NSObject, AVPlayerItemLegibleOutputPushDelegate 
 
         let asset = item.asset
         Task { @MainActor [weak self] in
-            let sidecars = await Task.detached { Self.findSidecars(for: url) }.value
+            let sidecars = await Task.detached { url.map(Self.findSidecars) ?? [] }.value
             let group = try? await asset.loadMediaSelectionGroup(for: .legible)
             self?.setTracks(sidecars: sidecars, group: group)
         }

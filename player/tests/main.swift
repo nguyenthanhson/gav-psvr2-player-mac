@@ -81,5 +81,20 @@ check(variables(StashQuery.saveActivity(id: "1", resumeTime: nil, playDuration: 
 check(variables(StashQuery.saveActivity(id: "1", resumeTime: 0, playDuration: 10))["t"] as? Double == 0, "reset sent")
 check((StashQuery.addPlay(id: "1")["query"] as! String).contains("{ count }"), "addPlay selects count")
 
+// MARK: - Per-video stores
+
+let suite = "psvr2player.tests"
+UserDefaults.standard.removePersistentDomain(forName: suite)
+let scratch = UserDefaults(suiteName: suite)!
+scratch.set(["/old.mp4": 5.0], forKey: "resumePositions")
+var store = KeyedStore<Double>(name: "resumePositions", defaults: scratch)
+store["/v/a.mp4"] = 42
+check(scratch.dictionary(forKey: "resumePositions") as? [String: Double] == ["/old.mp4": 5, "/v/a.mp4": 42],
+      "saved under the store's name, next to earlier entries")
+check(scratch.object(forKey: "/v/a.mp4") == nil, "no stray key per video")
+store["/v/a.mp4"] = nil
+check(store["/v/a.mp4"] == nil && store["/old.mp4"] == 5, "removal")
+UserDefaults.standard.removePersistentDomain(forName: suite)
+
 print("\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
