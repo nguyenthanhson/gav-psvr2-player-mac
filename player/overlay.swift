@@ -66,14 +66,12 @@ final class UIOverlay {
     private(set) var cursorU: Double = 0.5
     private(set) var cursorV: Double = 0.5
 
-    // Where to teleport the real cursor on capture (headset screen center, CG coordinates)
-    var warpPoint: CGPoint?
-    // Headset display in CG coordinates: the system cursor is hidden while it
-    // is over it with the panel closed (nothing to click, and it shows in the
-    // headset as a stray arrow)
+    // Headset display in CG coordinates, nil in preview mode (no mouse capture).
+    // Capture teleports the real cursor to its center; with the panel closed
+    // the system cursor is hidden while over it (nothing to click, and it
+    // shows in the headset as a stray arrow)
     var vrFrameCG: CGRect?
-    private var strayCursorHidden = false
-    var captureEnabled = true
+    private var cursorHidden = false
 
     weak var renderer: Renderer?
     var onOpenFile: ((URL) -> Void)?
@@ -572,36 +570,37 @@ final class UIOverlay {
     }
 
     private func updateStrayCursor() {
+        // While captured the cursor stays hidden
+        guard !mouseCaptured else { return }
         var wantHidden = false
-        if captureEnabled, hmdWorn, !mouseCaptured, NSApp.isActive,
+        if hmdWorn, NSApp.isActive,
            let frame = vrFrameCG, let pos = CGEvent(source: nil)?.location {
             wantHidden = frame.contains(pos)
         }
-        guard wantHidden != strayCursorHidden else { return }
-        strayCursorHidden = wantHidden
-        if wantHidden { NSCursor.hide() } else { NSCursor.unhide() }
+        setCursorHidden(wantHidden)
+    }
+
+    // NSCursor hide/unhide calls are counted: only act on a change
+    private func setCursorHidden(_ hidden: Bool) {
+        guard hidden != cursorHidden else { return }
+        cursorHidden = hidden
+        if hidden { NSCursor.hide() } else { NSCursor.unhide() }
     }
 
     private func captureMouse() {
-        guard captureEnabled, hmdWorn, !mouseCaptured else { return }
-        if strayCursorHidden {
-            strayCursorHidden = false
-            NSCursor.unhide()
-        }
+        guard let frame = vrFrameCG, hmdWorn, !mouseCaptured else { return }
         mouseCaptured = true
         savedMousePos = CGEvent(source: nil)?.location
-        if let warp = warpPoint {
-            CGWarpMouseCursorPosition(warp)
-        }
+        CGWarpMouseCursorPosition(CGPoint(x: frame.midX, y: frame.midY))
         CGAssociateMouseAndMouseCursorPosition(0)
-        NSCursor.hide()
+        setCursorHidden(true)
     }
 
     private func releaseMouse(restorePosition: Bool = true) {
         guard mouseCaptured else { return }
         mouseCaptured = false
         CGAssociateMouseAndMouseCursorPosition(1)
-        NSCursor.unhide()
+        setCursorHidden(false)
         if restorePosition, let pos = savedMousePos {
             CGWarpMouseCursorPosition(pos)
         }

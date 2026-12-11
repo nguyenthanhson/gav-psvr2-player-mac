@@ -228,7 +228,7 @@ static void *status_thread_fn(void *arg)
 	 * the prediction tail. Window = 1 s (clock drift is negligible) */
 	uint32_t jit_prev_vts = 0;
 	double jit_vts_s = 0, jit_last_arrival = 0, jit_win_start = 0;
-	double jit_min = 1e9, jit_sum = 0, jit_max = 0, jit_gap_max = 0;
+	double jit_gap_max = 0;
 	double jit_offsets[2048];
 	int jit_n = 0, jit_have = 0;
 
@@ -270,23 +270,23 @@ static void *status_thread_fn(void *arg)
 				jit_offsets[jit_n++] = arrival - jit_vts_s;
 			}
 			if (arrival - jit_win_start >= 1.0) {
-				for (int i = 0; i < jit_n; i++) {
-					if (jit_offsets[i] < jit_min) jit_min = jit_offsets[i];
+				double min = jit_offsets[0];
+				for (int i = 1; i < jit_n; i++) {
+					if (jit_offsets[i] < min) min = jit_offsets[i];
 				}
+				double sum = 0, max = 0;
 				int over1 = 0, over2 = 0;
 				for (int i = 0; i < jit_n; i++) {
-					double d = jit_offsets[i] - jit_min;
-					jit_sum += d;
-					if (d > jit_max) jit_max = d;
+					double d = jit_offsets[i] - min;
+					sum += d;
+					if (d > max) max = d;
 					if (d > 0.001) over1++;
 					if (d > 0.002) over2++;
 				}
 				fprintf(stderr, "[imu] usb jitter: avg %.2f max %.2f ms, >1ms %d >2ms %d of %d packets, longest gap %.2f ms\n",
-				        jit_n ? jit_sum / jit_n * 1e3 : 0.0, jit_max * 1e3, over1, over2, jit_n,
-				        jit_gap_max * 1e3);
+				        sum / jit_n * 1e3, max * 1e3, over1, over2, jit_n, jit_gap_max * 1e3);
 				jit_n = 0;
-				jit_sum = jit_max = jit_gap_max = 0;
-				jit_min = 1e9;
+				jit_gap_max = 0;
 				jit_win_start = arrival;
 			}
 		}
