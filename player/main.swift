@@ -2221,12 +2221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Control panel inside the headset (appears on mouse movement)
         let overlay = UIOverlay(device: device)
         overlay.renderer = renderer
-        overlay.captureEnabled = vrScreen != nil
-        let primaryHeight = NSScreen.screens[0].frame.height
-        overlay.vrFrameCG = vrScreen == nil ? nil : CGRect(
-            x: screen.frame.minX, y: primaryHeight - screen.frame.maxY,
-            width: screen.frame.width, height: screen.frame.height)
-        overlay.warpPoint = CGPoint(x: screen.frame.midX, y: primaryHeight - screen.frame.midY)
+        overlay.vrFrameCG = vrScreen.map { Self.cgRect($0.frame) }
         overlay.onOpenFile = { [weak self] url in
             self?.loadVideo(url)
         }
@@ -2612,18 +2607,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ? "on" : "off")
     }
 
+    // NSScreen (y up from the bottom of the main screen) -> CG (y down from the top)
+    private static func cgRect(_ f: NSRect) -> CGRect {
+        let primaryHeight = NSScreen.screens[0].frame.height
+        return CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+    }
+
     // Watchdog: foreign windows that land on the headset display are moved to the monitor
     private var sweeperWarned = Set<String>()
     private func startWindowSweeper(vrScreen: NSScreen) {
         let deskScreen = NSScreen.screens.first { $0 != vrScreen } ?? vrScreen
         guard deskScreen != vrScreen else { return }
-        // NSScreen (y up from the bottom of the main screen) -> CG (y down from the top)
-        let primaryHeight = NSScreen.screens[0].frame.height
-        func cgRect(_ f: NSRect) -> CGRect {
-            CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
-        }
         let sweeper = WindowSweeper(
-            vrFrame: cgRect(vrScreen.frame), targetFrame: cgRect(deskScreen.frame))
+            vrFrame: Self.cgRect(vrScreen.frame), targetFrame: Self.cgRect(deskScreen.frame))
         sweeper.onStray = { [weak self] name, moved in
             if moved {
                 self?.renderer.overlay?.showOSD("Window \"\(name)\" moved to the monitor", duration: 4)
