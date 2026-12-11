@@ -814,13 +814,26 @@ final class VideoSource {
         resumeGate.isOpen ? (pendingSeek ?? player.currentTime()).seconds : nil
     }
 
+    // Streams: shown while waiting for data
+    var onBuffering: ((Bool) -> Void)?
+    private var bufferingNotice = BufferingNotice()
+
+    private func noteBuffering(waiting: Bool) {
+        if let show = bufferingNotice.sample(waiting: waiting, now: CACurrentMediaTime()) {
+            print("[stash] \(show ? "buffering…" : "playing again")")
+            onBuffering?(show)
+        }
+    }
+
     private func sampleActivity() {
+        noteBuffering(waiting: player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
         reporter?.sample(playing: player.timeControlStatus == .playing, position: reportablePosition,
                          duration: player.currentItem?.duration.seconds ?? .nan, now: CACurrentMediaTime())
     }
 
     // Last report of this opening; safe to call twice
     func finishActivity() {
+        noteBuffering(waiting: false)
         playingObservation = nil
         activityTimer?.invalidate()
         activityTimer = nil
@@ -2898,6 +2911,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if !source.isLocal {
+            vs.onBuffering = { [weak renderer] show in
+                renderer?.overlay?.setStickyOSD(show ? "Buffering…" : nil)
+            }
             vs.onFailed = { [weak renderer, weak vs] in
                 guard let renderer, let vs, renderer.video === vs else { return }
                 renderer.stopVideo()

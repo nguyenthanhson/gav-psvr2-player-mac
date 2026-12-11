@@ -14,10 +14,11 @@ The repo is published on GitHub: code, comments, UI strings, logs, README and ne
 brew install libusb
 cd player && make          # builds psvr2player and wraps it into PSVR2Player.app (ad-hoc codesigned)
 cd player && make clean
+cd player && make test     # checks of the Foundation-only files (tests/main.swift)
 player/play [video.mp4]    # launch; streams the app log to the terminal
 ```
 
-- There is no Xcode project, no SwiftPM package, no tests and no linter. `make` is the only check — it must compile cleanly (C is built with `-Wall`).
+- There is no Xcode project, no SwiftPM package and no linter. `make` must succeed without new warnings (C is built with `-Wall`) and `make test` must pass. The checks cover only the Foundation files (`CORE` in the Makefile) — keep those free of AppKit and libusb.
 - Always run through the `.app` bundle via `play`, not the bare `psvr2player` binary. Without `Info.plist` macOS can't show the removable-volume prompt and reads from external disks hang forever; `play` uses `open` so the app, not the terminal, is the "responsible" process for permissions. Rebuilding changes the ad-hoc signature, so granted permissions (Full Disk Access, Accessibility) may need to be re-added.
 - The log always goes to `~/Library/Logs/PSVR2Player.log` when stdout is not a terminal (i.e. via `open`/Finder); `play` tails that file. Swift `print` and the C core's `stderr` share one descriptor. Log lines are tagged by subsystem (`[usb]`, `[display]`, …).
 - Without a headset display the player falls back to a preview window on the main screen (and without USB it renders with default calibration and no tracking; proximity-sensor logic is disabled there), so the build can be smoke-tested without hardware: `player/play some_180_SBS.mp4`, then check the log. Hot-plugging the *display* is not supported (the player asks for a restart); the USB link reconnects by itself.
@@ -70,6 +71,16 @@ One fullscreen-triangle pass. The Metal shader is an inline string (`shaderSourc
 - `PlaybackConfig.detect(from:)` guesses projection and stereo layout from the file name (whole-token tags incl. DeoVR's `_3DH`/`_3DV`/`MKX200`…; `180`/`360` only when not part of a longer number) and returns a `Detection` whose flags say what the name really named; `Detection.apply` lets track metadata (`ProjectionKind` incl. `Rectilinear` → flat, `ViewPackingKind`, MV-HEVC = mono because only the base layer is decoded) and the frame shape (not 2:1 / 1:1 / 1:2 / 4:1 → flat movie) fill in the rest when `describeTracks` finishes. Both are pure functions.
 - `Renderer.config.didSet` is the single place that remembers a manual format: any change while a file is open is saved to `FormatStore` (per path) unless it equals `renderer.detection.config`. Loading code (remembered choice, track metadata) uses `loadConfig(_:)`, which skips that save; don't assign `config` directly for non-user reasons while a video is open.
 - Audio is routed to the headset's USB audio output via CoreAudio; input-only PS VR2 audio devices must be skipped (selecting one makes playback never advance). The device has no volume control, so volume is the player's own 0–100 %.
+
+### Stash
+
+- Everything about "what is playing" comes from `MediaSource` (`media.swift`), not from the URL: display name, persistence key (`url.path` for files, `stash:oshash:…` for scenes), and whether file-only features apply (sidecar `.srt`, `ResumeStore`, MKV remux, the `H` retag). `Renderer.stopVideo` returns to the list the source came from.
+- `stashmodel.swift` (queries, parsing, `StashBrowser` state, panel layout), `stashclient.swift`, `stashview.swift` (drawing, thumbnails). The server is `UserDefaults` `stashURL`; `play stash:<id>` opens one scene.
+- `stashloader.swift`: AVFoundation refuses `hev1`, so those streams are served through an `AVAssetResourceLoaderDelegate` that patches the 4-byte tag in flight. The delegate is held weakly — `VideoSource` retains it.
+- `activity.swift`: time is counted only while `timeControlStatus == .playing`; Stash *adds* `playDuration`, so a failed report is never resent. No position is sent until the resume seek has landed (`ResumeGate`). Reports run on their own queue and must not need the main thread (quit waits there).
+- A stream that is still buffering must not trip the no-frames pixel-format fallback (`FrameWatchdog`).
+- Plain `http` to Tailscale addresses needs the ATS exceptions in `Info.plist`; LAN addresses and bare host names don't.
+- Playing a scene writes to the user's Stash library. To try things without that, point `stashURL` at a stand-in server.
 
 ### Windows and input
 

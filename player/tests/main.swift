@@ -235,6 +235,17 @@ check(disjoint(all), "tabs, tiles, titles and buttons don't overlap")
 check(disjoint(StashLayout.tabs + StashLayout.names + bottom), "name list doesn't overlap")
 check(StashLayout.tiles[0].minY > StashLayout.tiles[4].minY, "first row is on top")
 
+// MARK: - Buffering notice
+
+var notice = BufferingNotice()
+check(notice.sample(waiting: true, now: 0) == nil, "not at once")
+check(notice.sample(waiting: true, now: 0.9) == nil, "a short wait stays silent")
+check(notice.sample(waiting: true, now: 1.1) == true, "shown after a second")
+check(notice.sample(waiting: true, now: 5) == nil, "only changes are reported")
+check(notice.sample(waiting: false, now: 6) == false, "cleared")
+check(notice.sample(waiting: false, now: 7) == nil, "and stays cleared")
+check(notice.sample(waiting: true, now: 8) == nil, "the next wait starts over")
+
 // MARK: - Per-video stores
 
 let suite = "psvr2player.tests"

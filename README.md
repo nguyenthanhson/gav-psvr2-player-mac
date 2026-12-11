@@ -13,6 +13,11 @@ read over USB via libusb.
 
 Tested on: MacBook Air M4, macOS 15+, PSVR2 + PC adapter (DP cable + USB).
 
+This repository is based on
+[GAVProject/gav-psvr2-player-mac](https://github.com/GAVProject/gav-psvr2-player-mac)
+and adds browsing a [Stash](https://github.com/stashapp/stash) library from the
+headset (see [Stash library](#stash-library)).
+
 The adapter is mandatory. Plugging the headset cable straight into a Mac
 Thunderbolt port doesn't even power it up (no standby LED, nothing appears
 on USB). The headset's USB-C plug follows the VirtualLink spec — its own
@@ -141,6 +146,30 @@ wheel — scroll list. Trackpad: two-finger scroll — list, two-finger
 press-drag — tilt scene.
 Debug: `P` pose prediction · `[`/`]` look-ahead bias · `T` measured/fixed look-ahead · `S` scanline correction ·
 `C` chromatic correction · `D` vsync.
+
+## Stash library
+
+The headset panel can browse a Stash server and stream from it: tabs for Recent,
+Random, Performers, Studios and Tags, thumbnails eight to a page, mouse wheel to
+page. Point the player at your server once (an example private address):
+
+```sh
+defaults write local.psvr2player stashURL "http://192.168.1.10:9999"
+```
+
+The file list then has a **Stash** button. Without the setting nothing changes.
+
+- Resume position, time watched and play count are saved in Stash, so they show
+  up in its web interface. A play counts after 30 seconds. Media files are never
+  modified.
+- HEVC tagged `hev1` is corrected while it streams, when the file's header holds
+  what the decoder needs.
+- Only MP4, M4V and MOV files are listed. No typed search yet, and no support
+  for a Stash that asks for a password or API key.
+- Plain `http` works for servers on your own network and over Tailscale; a public
+  host name needs `https`.
+- A video whose bitrate is higher than your network delivers will pause with
+  "Buffering…".
 
 ## Layout
 

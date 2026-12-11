@@ -134,3 +134,22 @@ final class ActivityReporter {
         }
     }
 }
+
+// "Buffering…" once a stream has been waiting for data for a second
+struct BufferingNotice {
+    private var waitingSince: Double?
+    private var shown = false
+
+    // true — show it, false — take it down, nil — no change
+    mutating func sample(waiting: Bool, now: Double) -> Bool? {
+        if !waiting {
+            waitingSince = nil
+        } else if waitingSince == nil {
+            waitingSince = now
+        }
+        let wanted = waitingSince.map { now - $0 > 1 } ?? false
+        guard wanted != shown else { return nil }
+        shown = wanted
+        return wanted
+    }
+}
