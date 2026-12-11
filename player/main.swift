@@ -803,6 +803,38 @@ final class VideoSource {
     var onFailed: (() -> Void)?
     private var statusObservation: NSKeyValueObservation?
 
+    // Stash scenes only: what was watched goes back to the server
+    private var reporter: ActivityReporter?
+    private var resumeGate = ResumeGate()
+    private var playingObservation: NSKeyValueObservation?
+    private var activityTimer: Timer?
+
+    // The position Stash may be told; nil while the saved one is being sought
+    private var reportablePosition: Double? {
+        resumeGate.isOpen ? (pendingSeek ?? player.currentTime()).seconds : nil
+    }
+
+    private func sampleActivity() {
+        reporter?.sample(playing: player.timeControlStatus == .playing, position: reportablePosition,
+                         duration: player.currentItem?.duration.seconds ?? .nan, now: CACurrentMediaTime())
+    }
+
+    // Last report of this opening; safe to call twice
+    func finishActivity() {
+        playingObservation = nil
+        activityTimer?.invalidate()
+        activityTimer = nil
+        reporter?.close(position: reportablePosition,
+                        duration: player.currentItem?.duration.seconds ?? .nan, now: CACurrentMediaTime())
+        reporter = nil
+    }
+
+    // Continue from a saved position
+    func resume(at seconds: Double) {
+        resumeGate.arm()
+        seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+    }
+
     // Serves the asset's bytes when they need correcting (hev1)
     private var loader: RetagLoader?
 
@@ -845,6 +877,16 @@ final class VideoSource {
         saveTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.savePosition()
         }
+
+        if case .stash(let ref) = source.origin {
+            reporter = ActivityReporter(sceneID: ref.sceneID, sink: StashClient(server: ref.server))
+            playingObservation = player.observe(\.timeControlStatus) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.sampleActivity() }
+            }
+            activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                self?.sampleActivity()
+            }
+        }
     }
 
     private var saveTimer: Timer?
@@ -858,11 +900,12 @@ final class VideoSource {
         pendingSeek = target
         seekGeneration += 1
         let generation = seekGeneration
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .positiveInfinity) { [weak self] _ in
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .positiveInfinity) { [weak self] finished in
             DispatchQueue.main.async {
                 // A newer seek cancels this one — its target stays in charge
                 guard let self, self.seekGeneration == generation else { return }
                 self.pendingSeek = nil
+                self.resumeGate.seekFinished(finished)
             }
         }
     }
@@ -962,6 +1005,7 @@ final class VideoSource {
     func stop() {
         statusObservation = nil
         savePosition()
+        finishActivity()
         saveTimer?.invalidate()
         saveTimer = nil
         player.pause()
@@ -2881,7 +2925,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Resume from the last position if the file was watched before
         if let resume = resumeAt, resume > 15 {
-            vs.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
+            vs.resume(at: resume)
             let s = Int(resume)
             let ts = s >= 3600
                 ? String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
@@ -2992,6 +3036,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         remuxer?.cancel(wait: true)
         renderer?.video?.savePosition()
+        renderer?.video?.finishActivity()
+        ActivityReporter.drain(timeout: 2)
         renderer?.overlay?.hide()
         if let link = cvLink {
             CVDisplayLinkStop(link)

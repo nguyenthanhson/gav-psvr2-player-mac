@@ -124,6 +124,76 @@ let moov = box("moov", box("trak", box("mdia", box("minf", box("stbl", stsd)))))
 if case .needsRemux = HEVTag.inspect(source: MemorySource(data: moov)) { check(true, "no hvcC") }
 else { check(false, "hev1 without hvcC needs a remux") }
 
+// MARK: - Played time and reporting
+
+var t = PlayTimeTracker()
+t.sample(playing: true, now: 0); t.sample(playing: true, now: 4)
+t.sample(playing: false, now: 5); t.sample(playing: true, now: 65); t.sample(playing: true, now: 66)
+check(t.total == 6, "pause and stall are not counted (got \(t.total))")
+check(t.takeUnsent() == 6 && t.unsent == 0 && t.total == 6, "taken once")
+check(ResumeRule.resumeTime(position: 10, duration: 600) == nil, "before 15 s")
+check(ResumeRule.resumeTime(position: 100, duration: 600) == 100, "middle")
+check(ResumeRule.resumeTime(position: 580, duration: 600) == 0, "last 30 s resets")
+check(ResumeRule.resumeTime(position: 30, duration: 50) == nil, "short clip")
+check(ResumeRule.resumeTime(position: .nan, duration: 600) == nil
+      && ResumeRule.resumeTime(position: 100, duration: .nan) == nil, "unknown time")
+var gate = ResumeGate(); check(gate.isOpen, "nothing to resume")
+gate.arm(); check(!gate.isOpen, "closed while resuming")
+gate.seekFinished(false); check(!gate.isOpen, "interrupted or failed seek keeps it closed")
+gate.seekFinished(true); check(gate.isOpen, "landed")
+
+final class FakeSink: ActivitySink {
+    var saves: [(position: Double?, duration: Double)] = []
+    var plays = 0
+    var failure: Error?
+    func saveActivity(sceneID: String, resumeTime: Double?, playDuration: Double,
+                      done: @escaping (Error?) -> Void) {
+        saves.append((resumeTime, playDuration))
+        done(failure)
+    }
+    func addPlay(sceneID: String, done: @escaping (Error?) -> Void) {
+        plays += 1
+        done(failure)
+    }
+}
+// Samples once a second, as the player does; position follows the clock
+func watch(_ seconds: Int, resumeKnown: Bool = true, failing: Bool = false) -> FakeSink {
+    let sink = FakeSink()
+    if failing { sink.failure = StashError.badResponse }
+    let reporter = ActivityReporter(sceneID: "1", sink: sink)
+    for i in 0...seconds {
+        reporter.sample(playing: seconds > 0, position: resumeKnown ? Double(100 + i) : nil,
+                        duration: 600, now: Double(i))
+    }
+    reporter.close(position: resumeKnown ? Double(100 + seconds) : nil, duration: 600, now: Double(seconds))
+    ActivityReporter.drain(timeout: 5)
+    return sink
+}
+let never = watch(0)
+check(never.saves.isEmpty && never.plays == 0, "never played: nothing reported")
+let watched = watch(45)
+check(watched.saves.reduce(0) { $0 + $1.duration } == 45 && watched.plays == 1, "45 s: durations add up, one play")
+let positions = watched.saves.compactMap { $0.position }
+check(positions == positions.sorted() && positions.last == 145, "positions in order, ending where it stopped")
+check(watch(20).plays == 0, "20 s is not a play")
+let blind = watch(45, resumeKnown: false)
+check(blind.saves.reduce(0) { $0 + $1.duration } == 45 && blind.saves.allSatisfy { $0.position == nil },
+      "resume seek not landed: time counts, no position")
+let broken = watch(25, failing: true)
+check(broken.saves.reduce(0) { $0 + $1.duration } == 25, "a failed report is not resent")
+
+let stalled = FakeSink()
+let reporter = ActivityReporter(sceneID: "1", sink: stalled)
+reporter.sample(playing: true, position: 100, duration: 600, now: 0)
+reporter.sample(playing: true, position: 103, duration: 600, now: 3)
+reporter.sample(playing: false, position: 103, duration: 600, now: 4)
+ActivityReporter.drain(timeout: 5)
+check(stalled.saves.count == 1 && stalled.saves[0].duration == 4, "pausing reports what was played")
+reporter.close(position: 103, duration: 600, now: 90)
+reporter.close(position: 103, duration: 600, now: 91)
+ActivityReporter.drain(timeout: 5)
+check(stalled.saves.reduce(0) { $0 + $1.duration } == 4, "paused time and a second close add nothing")
+
 // MARK: - Per-video stores
 
 let suite = "psvr2player.tests"

@@ -7,7 +7,7 @@ APP = PSVR2Player.app
 all: $(APP)
 
 # Files that need only Foundation (no AppKit, no libusb): also built into the checks
-CORE = media.swift stashmodel.swift stashclient.swift stashloader.swift hevtag.swift
+CORE = media.swift stashmodel.swift stashclient.swift stashloader.swift hevtag.swift activity.swift
 
 test: $(CORE) tests/main.swift
 	swiftc $(CORE) tests/main.swift -framework AVFoundation -o tests/run

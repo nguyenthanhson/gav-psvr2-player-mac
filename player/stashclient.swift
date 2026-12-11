@@ -83,3 +83,28 @@ final class StashClient {
         return task
     }
 }
+
+// done comes on the session's queue, not through the main one like the calls
+// above: quitting blocks the main thread until the last report is out
+extension StashClient: ActivitySink {
+    func saveActivity(sceneID: String, resumeTime: Double?, playDuration: Double,
+                      done: @escaping (Error?) -> Void) {
+        mutate(StashQuery.saveActivity(id: sceneID, resumeTime: resumeTime, playDuration: playDuration),
+               done: done)
+    }
+
+    func addPlay(sceneID: String, done: @escaping (Error?) -> Void) {
+        mutate(StashQuery.addPlay(id: sceneID), done: done)
+    }
+
+    private func mutate(_ body: [String: Any], done: @escaping (Error?) -> Void) {
+        post(body) { result in
+            do {
+                _ = try StashParse.payload(result.get())
+                done(nil)
+            } catch {
+                done(error)
+            }
+        }
+    }
+}
