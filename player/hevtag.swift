@@ -1,5 +1,21 @@
 import Foundation
 
+// Where the MP4 header is read from: a file, or a Stash stream (range requests)
+protocol ByteSource {
+    func size() throws -> UInt64
+    // Up to `count` bytes; shorter only at the end
+    func read(at offset: UInt64, count: Int) throws -> Data
+}
+
+private struct FileByteSource: ByteSource {
+    let handle: FileHandle
+    func size() throws -> UInt64 { try handle.seekToEnd() }
+    func read(at offset: UInt64, count: Int) throws -> Data {
+        try handle.seek(toOffset: offset)
+        return try handle.read(upToCount: count) ?? Data()
+    }
+}
+
 // hev1 → hvc1 retag. AVFoundation refuses HEVC tagged hev1, yet many such
 // files already carry the VPS/SPS/PPS in the track header (hvcC box), i.e.
 // they are hvc1 in everything but the label. The fix is 4 bytes in the sample
@@ -39,14 +55,18 @@ enum HEVTag {
             return .unreadable("cannot open the file")
         }
         defer { try? fh.close() }
+        return inspect(source: FileByteSource(handle: fh))
+    }
+
+    static func inspect(source: ByteSource) -> Inspection {
         do {
-            let size = try fh.seekToEnd()
-            let hev1 = try findEntries(fh, start: 0, end: size).filter { $0.type == "hev1" }
+            let size = try source.size()
+            let hev1 = try findEntries(source, start: 0, end: size).filter { $0.type == "hev1" }
             if hev1.isEmpty {
                 return .notHev1
             }
             for entry in hev1 {
-                if let problem = try missingParameterSets(fh, entry) {
+                if let problem = try missingParameterSets(source, entry) {
                     return .needsRemux(problem)
                 }
             }
@@ -76,7 +96,7 @@ enum HEVTag {
             // Check every spot before writing any
             for offset in offsets {
                 try fh.seek(toOffset: offset)
-                guard try read(fh, 4) == Data("hev1".utf8) else {
+                guard try fh.read(upToCount: 4) == Data("hev1".utf8) else {
                     throw Failure(message: "The file changed while it was being checked")
                 }
             }
@@ -97,10 +117,9 @@ enum HEVTag {
 
     // MARK: - MP4 parsing
 
-    private static func read(_ fh: FileHandle, _ count: Int) throws -> Data {
-        guard let data = try fh.read(upToCount: count), data.count == count else {
-            throw Failure(message: "truncated")
-        }
+    private static func read(_ source: ByteSource, at offset: UInt64, _ count: Int) throws -> Data {
+        let data = try source.read(at: offset, count: count)
+        guard data.count == count else { throw Failure(message: "truncated") }
         return data
     }
 
@@ -113,17 +132,16 @@ enum HEVTag {
     }
 
     // Sample description entries (stsd) of every track
-    private static func findEntries(_ fh: FileHandle, start: UInt64, end: UInt64) throws -> [Entry] {
+    private static func findEntries(_ source: ByteSource, start: UInt64, end: UInt64) throws -> [Entry] {
         var out: [Entry] = []
         var pos = start
         while pos + 8 <= end {
-            try fh.seek(toOffset: pos)
-            let header = [UInt8](try read(fh, 8))
+            let header = [UInt8](try read(source, at: pos, 8))
             var size = u32(header, 0)
             let type = String(decoding: header[4..<8], as: UTF8.self)
             var body = pos + 8
             if size == 1 { // 64-bit size
-                let big = [UInt8](try read(fh, 8))
+                let big = [UInt8](try read(source, at: body, 8))
                 size = u32(big, 0) << 32 | u32(big, 4)
                 body = pos + 16
             } else if size == 0 { // to the end of the enclosing box
@@ -132,16 +150,14 @@ enum HEVTag {
             guard size >= 8, pos + size <= end else { break }
 
             if containers.contains(type) {
-                out += try findEntries(fh, start: body, end: pos + size)
+                out += try findEntries(source, start: body, end: pos + size)
             } else if type == "stsd" {
                 let stsdEnd = pos + size
-                try fh.seek(toOffset: body + 4) // version + flags
-                let count = u32([UInt8](try read(fh, 4)), 0)
+                let count = u32([UInt8](try read(source, at: body + 4, 4)), 0) // after version + flags
                 var entryPos = body + 8
                 var seen: UInt64 = 0
                 while seen < count, entryPos + 8 <= stsdEnd {
-                    try fh.seek(toOffset: entryPos)
-                    let eh = [UInt8](try read(fh, 8))
+                    let eh = [UInt8](try read(source, at: entryPos, 8))
                     let entrySize = u32(eh, 0)
                     guard entrySize >= 8, entryPos + entrySize <= stsdEnd else { break }
                     out.append(Entry(
@@ -157,9 +173,8 @@ enum HEVTag {
     }
 
     // nil — the hvcC box holds VPS, SPS and PPS; otherwise what is missing
-    private static func missingParameterSets(_ fh: FileHandle, _ entry: Entry) throws -> String? {
-        try fh.seek(toOffset: entry.offset)
-        let data = [UInt8](try read(fh, Int(min(entry.size, 65536))))
+    private static func missingParameterSets(_ source: ByteSource, _ entry: Entry) throws -> String? {
+        let data = [UInt8](try read(source, at: entry.offset, Int(min(entry.size, 65536))))
         let marker: [UInt8] = Array("hvcC".utf8)
         guard data.count > marker.count,
               let idx = (0...(data.count - marker.count)).first(where: {

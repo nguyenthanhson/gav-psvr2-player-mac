@@ -62,3 +62,11 @@ struct KeyedStore<Value> {
         }
     }
 }
+
+// A video output that delivers nothing is replaced after a couple of seconds
+// (see VideoSource). A stream that is still buffering is not that
+enum FrameWatchdog {
+    static func waitingForData(isStream: Bool, isPlaying: Bool) -> Bool {
+        isStream && !isPlaying
+    }
+}

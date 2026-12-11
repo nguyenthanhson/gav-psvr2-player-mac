@@ -7,7 +7,7 @@ APP = PSVR2Player.app
 all: $(APP)
 
 # Files that need only Foundation (no AppKit, no libusb): also built into the checks
-CORE = media.swift stashmodel.swift stashclient.swift
+CORE = media.swift stashmodel.swift stashclient.swift stashloader.swift hevtag.swift
 
 test: $(CORE) tests/main.swift
 	swiftc $(CORE) tests/main.swift -framework AVFoundation -o tests/run
@@ -19,7 +19,7 @@ cpsvr2.o: cpsvr2.c cpsvr2.h
 lut.o: lut.c
 	clang -O2 -c lut.c -o lut.o
 
-APP_SWIFT = main.swift overlay.swift sweeper.swift meta.swift passthrough.swift remux.swift hevtag.swift subtitles.swift
+APP_SWIFT = main.swift overlay.swift sweeper.swift meta.swift passthrough.swift remux.swift subtitles.swift
 
 psvr2player: $(APP_SWIFT) $(CORE) cpsvr2.o lut.o cpsvr2.h
 	swiftc -O -import-objc-header cpsvr2.h $(APP_SWIFT) $(CORE) cpsvr2.o lut.o \

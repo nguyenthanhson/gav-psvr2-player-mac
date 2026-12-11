@@ -799,7 +799,15 @@ final class VideoSource {
     ]
 
     // asset: a prepared one when the bytes don't come straight from source.url
-    init(source: MediaSource, device: MTLDevice, asset: AVURLAsset? = nil) {
+    // The item could not be opened (server error, unsupported file)
+    var onFailed: (() -> Void)?
+    private var statusObservation: NSKeyValueObservation?
+
+    // Serves the asset's bytes when they need correcting (hev1)
+    private var loader: RetagLoader?
+
+    init(source: MediaSource, device: MTLDevice, asset: AVURLAsset? = nil, loader: RetagLoader? = nil) {
+        self.loader = loader
         self.source = source
         let item = AVPlayerItem(asset: asset ?? AVURLAsset(url: source.url))
         // Without pitch correction, audio at rates ≠ 1× turns into a squeak
@@ -814,6 +822,14 @@ final class VideoSource {
         // At end of file — stop and rewind to the start (no looping);
         // "Play" will start from the beginning
         describeTracks(item.asset)
+        statusObservation = item.observe(\.status) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            let why = item.error?.localizedDescription ?? "unknown error"
+            DispatchQueue.main.async {
+                print("[video] cannot open: \(why)")
+                self?.onFailed?()
+            }
+        }
 
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
@@ -944,11 +960,14 @@ final class VideoSource {
 
     // Explicit stop when replacing the file
     func stop() {
+        statusObservation = nil
         savePosition()
         saveTimer?.invalidate()
         saveTimer = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
+        loader?.invalidate()
+        loader = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
@@ -1159,6 +1178,11 @@ final class VideoSource {
 
     // No frames — try the next pixel format
     private func retryOtherFormatIfNeeded() {
+        if FrameWatchdog.waitingForData(isStream: !source.isLocal,
+                                        isPlaying: player.timeControlStatus == .playing) {
+            noFrameSince = CACurrentMediaTime()
+            return
+        }
         guard !gotAnyFrame, player.rate != 0,
               CACurrentMediaTime() - noFrameSince > 2,
               let item = player.currentItem else { return }
@@ -2170,14 +2194,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // File to open at launch: command-line argument, or a Finder/Dock open
     // that started the app
     private var videoURL: URL?
+    // `play stash:<id>`: a developer shortcut to one scene
+    private let startSceneID: String?
+    // Bumped by every choice of something to play: a scene still being fetched
+    // or prepared for an earlier choice is dropped
+    private var openGeneration = 0
 
-    init(videoURL: URL?) {
+    init(videoURL: URL?, sceneID: String? = nil) {
         self.videoURL = videoURL
+        self.startSceneID = sceneID
     }
 
     // "Open With", a drop on the Dock icon, `open -a PSVR2Player file`
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let url = urls.first else { return }
+        // AppKit reports a `stash:<id>` argument here too, as if it were a file
+        guard let url = urls.first, !url.lastPathComponent.hasPrefix("stash:") else { return }
         guard let renderer else {
             // Still launching: applicationDidFinishLaunching picks it up
             videoURL = url
@@ -2250,6 +2281,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let url = videoURL {
             loadVideo(url)
+        } else if let id = startSceneID {
+            openScene(id: id)
         }
 
         let view = PlayerView(frame: screen.frame, device: device)
@@ -2363,7 +2396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // No file — open the picker in the headset right away
-        if videoURL == nil {
+        if videoURL == nil && startSceneID == nil {
             overlay.openPicker()
         }
 
@@ -2735,6 +2768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // A local file
     func loadVideo(_ url: URL) {
         guard renderer != nil else { return }
+        openGeneration += 1
         cancelRemux()
         if Remuxer.handles(url) {
             if let mp4 = Remuxer.existingRemux(for: url) {
@@ -2748,12 +2782,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         play(.local(url), resumeAt: ResumeStore.position(for: url.path))
     }
 
-    func play(_ source: MediaSource, asset: AVURLAsset? = nil, resumeAt: Double?) {
+    private func openScene(id: String) {
+        guard let server = StashConfig.server else {
+            print("[stash] no server set: defaults write local.psvr2player stashURL http://host:9999")
+            return
+        }
+        openGeneration += 1
+        let generation = openGeneration
+        StashClient(server: server).scene(id: id) { [weak self] result in
+            guard let self, self.openGeneration == generation else { return }
+            switch result {
+            case .success(let scene?):
+                self.openScene(scene)
+            case .success(nil):
+                print("[stash] no playable scene \(id)")
+            case .failure(let error):
+                print("[stash] scene \(id): \(error.message)")
+            }
+        }
+    }
+
+    func openScene(_ scene: StashScene) {
+        guard let server = StashConfig.server else { return }
+        openGeneration += 1
+        let generation = openGeneration
+        let source = scene.source(server: server)
+        let type = scene.basename.lowercased().hasSuffix(".mov") ? AVFileType.mov : AVFileType.mp4
+        // HEVC: the header is read over the network first
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let opening = StreamOpening.prepare(url: scene.stream, videoCodec: scene.videoCodec,
+                                                contentType: type.rawValue)
+            DispatchQueue.main.async {
+                guard let self, self.openGeneration == generation else { return }
+                switch opening {
+                case .direct:
+                    self.play(source, resumeAt: scene.resumeTime)
+                case .retag(let loader):
+                    print("[stash] scene \(scene.id): hev1, correcting the tag in flight")
+                    self.play(source, asset: loader.makeAsset(), loader: loader, resumeAt: scene.resumeTime)
+                case .unplayable(let why):
+                    print("[stash] scene \(scene.id) can't be played: \(why)")
+                    self.renderer?.overlay?.showOSD("This video can't be played", duration: 8)
+                }
+            }
+        }
+    }
+
+    func play(_ source: MediaSource, asset: AVURLAsset? = nil, loader: RetagLoader? = nil,
+              resumeAt: Double?) {
         guard let renderer else { return }
         hev1Candidate = nil
         cancelRemux()
         renderer.video?.stop()
-        let vs = VideoSource(source: source, device: renderer.device, asset: asset)
+        let vs = VideoSource(source: source, device: renderer.device, asset: asset, loader: loader)
         vs.onUnsupported = { [weak renderer] message in
             renderer?.overlay?.showOSD(message, duration: 8)
         }
@@ -2762,6 +2843,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             vs.onHEV1 = { [weak self, weak vs] in
                 guard let self, let vs else { return }
                 self.offerHEV1Fix(for: vs)
+            }
+        }
+        if !source.isLocal {
+            vs.onFailed = { [weak renderer, weak vs] in
+                guard let renderer, let vs, renderer.video === vs else { return }
+                renderer.stopVideo()
+                renderer.overlay?.showOSD("This video can't be played", duration: 8)
             }
         }
         vs.routeAudioToHeadset()
@@ -2937,10 +3025,12 @@ if isatty(STDOUT_FILENO) == 0 {
 
 let args = CommandLine.arguments
 // With no argument, the file is chosen via the in-headset panel after launch
-let url: URL? = args.count > 1 ? URL(fileURLWithPath: args[1]) : nil
+let sceneID: String? = args.count > 1 && args[1].hasPrefix("stash:")
+    ? String(args[1].dropFirst("stash:".count)) : nil
+let url: URL? = args.count > 1 && sceneID == nil ? URL(fileURLWithPath: args[1]) : nil
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-let delegate = AppDelegate(videoURL: url)
+let delegate = AppDelegate(videoURL: url, sceneID: sceneID)
 app.delegate = delegate
 app.run()

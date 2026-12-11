@@ -81,6 +81,49 @@ check(variables(StashQuery.saveActivity(id: "1", resumeTime: nil, playDuration: 
 check(variables(StashQuery.saveActivity(id: "1", resumeTime: 0, playDuration: 10))["t"] as? Double == 0, "reset sent")
 check((StashQuery.addPlay(id: "1")["query"] as! String).contains("{ count }"), "addPlay selects count")
 
+// MARK: - Frame watchdog (when to try another pixel format)
+
+check(FrameWatchdog.waitingForData(isStream: true, isPlaying: false), "buffering stream: don't count")
+check(!FrameWatchdog.waitingForData(isStream: true, isPlaying: true), "playing stream with no picture: count")
+check(!FrameWatchdog.waitingForData(isStream: false, isPlaying: false), "local files as before")
+
+// MARK: - hev1 over HTTP
+
+check(HTTPByteSource.totalLength(contentRange: "bytes 0-1/3928539866") == 3928539866, "length")
+check(HTTPByteSource.totalLength(contentRange: "bytes 0-1/*") == nil, "unknown length")
+check(HTTPByteSource.accepts(status: 206, contentRange: "bytes 100-199/500", requestedOffset: 100), "good range")
+check(!HTTPByteSource.accepts(status: 200, contentRange: nil, requestedOffset: 0), "200 refused")
+check(!HTTPByteSource.accepts(status: 206, contentRange: "bytes 0-99/500", requestedOffset: 100), "wrong offset")
+
+var head = Data("0123456789he".utf8), tail = Data("v1456789".utf8)
+RetagLoader.patch(&head, startingAt: 0, tagOffsets: [10])
+RetagLoader.patch(&tail, startingAt: 12, tagOffsets: [10])
+check(String(decoding: head + tail, as: UTF8.self) == "0123456789hvc1456789", "tag split across chunks")
+var other = Data("abcdef".utf8)
+RetagLoader.patch(&other, startingAt: 100, tagOffsets: [10])
+check(other == Data("abcdef".utf8), "chunk away from the tag is untouched")
+
+struct MemorySource: ByteSource {
+    let data: Data
+    func size() throws -> UInt64 { UInt64(data.count) }
+    func read(at offset: UInt64, count: Int) throws -> Data {
+        guard offset < UInt64(data.count) else { return Data() }
+        return data.subdata(in: Int(offset)..<min(data.count, Int(offset) + count))
+    }
+}
+if case .notHev1 = HEVTag.inspect(source: MemorySource(data: Data())) { check(true, "empty") }
+else { check(false, "empty source is not hev1") }
+// A minimal moov > trak > mdia > minf > stbl > stsd with one hev1 entry and no hvcC
+func box(_ type: String, _ body: Data) -> Data {
+    var size = UInt32(body.count + 8).bigEndian
+    return Data(bytes: &size, count: 4) + Data(type.utf8) + body
+}
+let entry = box("hev1", Data(repeating: 0, count: 78))
+let stsd = box("stsd", Data([0, 0, 0, 0, 0, 0, 0, 1]) + entry)
+let moov = box("moov", box("trak", box("mdia", box("minf", box("stbl", stsd)))))
+if case .needsRemux = HEVTag.inspect(source: MemorySource(data: moov)) { check(true, "no hvcC") }
+else { check(false, "hev1 without hvcC needs a remux") }
+
 // MARK: - Per-video stores
 
 let suite = "psvr2player.tests"
