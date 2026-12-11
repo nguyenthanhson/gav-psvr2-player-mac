@@ -63,6 +63,7 @@ final class StashClient {
     }
 
     // A cancelled request reports nothing
+    @discardableResult
     private func request<T>(_ body: [String: Any], parse: @escaping (Data) throws -> T,
                             completion: @escaping (Result<T, StashError>) -> Void) -> URLSessionTask {
         var task: URLSessionTask!
