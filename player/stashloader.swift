@@ -103,6 +103,7 @@ final class RetagLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private let contentType: String
     private let queue = DispatchQueue(label: "stash.retag")
     private var pending: [Int: Pending] = [:]
+    private var invalidated = false
     private lazy var session: URLSession = {
         let operations = OperationQueue()
         operations.maxConcurrentOperationCount = 1
@@ -129,6 +130,11 @@ final class RetagLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     // The session retains its delegate until told otherwise
     func invalidate() {
         queue.async { [self] in
+            invalidated = true
+            // Whoever is still waiting for bytes has to be told
+            for entry in pending.values {
+                entry.request.finishLoading(with: URLError(.cancelled))
+            }
             pending.removeAll()
             session.invalidateAndCancel()
         }
@@ -148,6 +154,8 @@ final class RetagLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
+        // AVFoundation may still ask after Stop; a task on an invalidated session throws
+        guard !invalidated else { return false }
         if let info = request.contentInformationRequest {
             info.contentType = contentType
             info.contentLength = Int64(length)

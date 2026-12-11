@@ -39,9 +39,9 @@ final class StashClient {
 
     // Completion on the session's queue, not the main one
     @discardableResult
-    func post(_ body: [String: Any],
+    func post(_ body: [String: Any], timeout: Double = 20,
               completion: @escaping (Result<Data, StashError>) -> Void) -> URLSessionTask {
-        var request = URLRequest(url: server.appendingPathComponent("graphql"), timeoutInterval: 20)
+        var request = URLRequest(url: server.appendingPathComponent("graphql"), timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -88,6 +88,9 @@ final class StashClient {
 // done comes on the session's queue, not through the main one like the calls
 // above: quitting blocks the main thread until the last report is out
 extension StashClient: ActivitySink {
+    // Reports go one at a time: each must be over before the queue gives up on it
+    static let mutationTimeout = 8.0
+
     func saveActivity(sceneID: String, resumeTime: Double?, playDuration: Double,
                       done: @escaping (Error?) -> Void) {
         mutate(StashQuery.saveActivity(id: sceneID, resumeTime: resumeTime, playDuration: playDuration),
@@ -99,7 +102,7 @@ extension StashClient: ActivitySink {
     }
 
     private func mutate(_ body: [String: Any], done: @escaping (Error?) -> Void) {
-        post(body) { result in
+        post(body, timeout: Self.mutationTimeout) { result in
             do {
                 _ = try StashParse.payload(result.get())
                 done(nil)

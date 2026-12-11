@@ -100,6 +100,7 @@ final class StashView {
     private var request: URLSessionTask?
     // What `scenes`/`names` belong to; differs from browser.generation while stale
     private var shown = -1
+    private var visible = false
 
     private static let retryRect = CGRect(x: 412, y: 196, width: 200, height: 56)
 
@@ -110,12 +111,19 @@ final class StashView {
 
     // MARK: - Lifecycle
 
-    // Shown (again): the same tab and page, freshly asked
+    // Shown (again): the same tab and page, freshly asked — after the report
+    // of the video just stopped, so its progress bar is current
     func appear() {
-        load()
+        visible = true
+        ActivityReporter.afterPending { [weak self] in
+            if let self, self.visible {
+                self.load()
+            }
+        }
     }
 
     func disappear() {
+        visible = false
         request?.cancel()
         request = nil
         loading = false

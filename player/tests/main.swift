@@ -1,4 +1,5 @@
 // Checks for the Foundation-only files: `make test` (no XCTest, no server)
+import AVFoundation
 import Foundation
 
 var passed = 0, failed = 0
@@ -245,6 +246,75 @@ check(notice.sample(waiting: true, now: 5) == nil, "only changes are reported")
 check(notice.sample(waiting: false, now: 6) == false, "cleared")
 check(notice.sample(waiting: false, now: 7) == nil, "and stays cleared")
 check(notice.sample(waiting: true, now: 8) == nil, "the next wait starts over")
+
+// MARK: - Stopping a hev1 stream
+
+// Connections are taken by the kernel and never answered
+func silentServerPort() -> UInt16 {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+    withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            _ = bind(fd, $0, size)
+            _ = listen(fd, 8)
+            _ = getsockname(fd, $0, &size)
+        }
+    }
+    return UInt16(bigEndian: address.sin_port)
+}
+func startLoading(_ asset: AVURLAsset) -> DispatchSemaphore {
+    let finished = DispatchSemaphore(value: 0)
+    Task.detached {
+        _ = try? await asset.load(.duration)
+        finished.signal()
+    }
+    return finished
+}
+let silent = URL(string: "http://127.0.0.1:\(silentServerPort())/scene/1/stream")!
+
+let busyLoader = RetagLoader(url: silent, length: 100_000, tagOffsets: [], contentType: "public.mpeg-4")
+let busyAsset = busyLoader.makeAsset()
+let busy = startLoading(busyAsset)
+Thread.sleep(forTimeInterval: 0.5)
+busyLoader.invalidate()
+check(busy.wait(timeout: .now() + 3) == .success, "stopping ends a load still waiting for bytes")
+
+let goneLoader = RetagLoader(url: silent, length: 100_000, tagOffsets: [], contentType: "public.mpeg-4")
+let goneAsset = goneLoader.makeAsset()
+goneLoader.invalidate()
+check(startLoading(goneAsset).wait(timeout: .now() + 3) == .success,
+      "a request arriving after stop is refused, not a crash")
+
+// MARK: - Report order
+
+check(StashClient.mutationTimeout < ActivityReporter.sendWait,
+      "a report gives up before the queue moves on to the next one")
+
+final class SlowSink: ActivitySink {
+    var delivered = false
+    func saveActivity(sceneID: String, resumeTime: Double?, playDuration: Double,
+                      done: @escaping (Error?) -> Void) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+            self.delivered = true
+            done(nil)
+        }
+    }
+    func addPlay(sceneID: String, done: @escaping (Error?) -> Void) { done(nil) }
+}
+let slow = SlowSink()
+let leaving = ActivityReporter(sceneID: "1", sink: slow)
+leaving.sample(playing: true, position: 100, duration: 600, now: 0)
+leaving.close(position: 105, duration: 600, now: 5)
+var seenDelivered: Bool?
+ActivityReporter.afterPending { seenDelivered = slow.delivered }
+let limit = Date().addingTimeInterval(3)
+while seenDelivered == nil && Date() < limit {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+}
+check(seenDelivered == true, "what follows Stop waits for the last report to arrive")
 
 // MARK: - Per-video stores
 

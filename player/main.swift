@@ -2858,7 +2858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.openGeneration == generation else { return }
             switch result {
             case .success(let scene?):
-                self.openScene(scene)
+                self.start(scene)
             case .success(nil):
                 print("[stash] no playable scene \(id)")
             case .failure(let error):
@@ -2867,7 +2867,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func openScene(_ scene: StashScene) {
+    // A tile of the grid. Its resume position dates from when the page was
+    // listed, and a report may still be on its way: ask for the scene again
+    func openScene(_ listed: StashScene) {
+        guard let server = StashConfig.server else { return }
+        openGeneration += 1
+        let generation = openGeneration
+        ActivityReporter.afterPending { [weak self] in
+            StashClient(server: server).scene(id: listed.id) { result in
+                guard let self, self.openGeneration == generation else { return }
+                self.start((try? result.get()) ?? listed)
+            }
+        }
+    }
+
+    private func start(_ scene: StashScene) {
         guard let server = StashConfig.server else { return }
         openGeneration += 1
         let generation = openGeneration

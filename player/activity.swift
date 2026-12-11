@@ -59,6 +59,8 @@ protocol ActivitySink {
 final class ActivityReporter {
     private static let reportEvery = 10.0
     private static let playCountsAfter = 30.0
+    // Longer than a request may take (StashClient.mutationTimeout)
+    static let sendWait = 10.0
     // One at a time across all videos, so an older position can't land last
     private static let queue = DispatchQueue(label: "stash.activity")
 
@@ -102,6 +104,12 @@ final class ActivityReporter {
         _ = done.wait(timeout: .now() + timeout)
     }
 
+    // On the main thread, once everything reported so far has been delivered:
+    // what Stash is asked next includes it
+    static func afterPending(_ block: @escaping () -> Void) {
+        queue.async { DispatchQueue.main.async(execute: block) }
+    }
+
     private func countPlayIfDue() {
         guard !countedPlay, tracker.total >= Self.playCountsAfter else { return }
         countedPlay = true
@@ -130,7 +138,7 @@ final class ActivityReporter {
                 }
                 done.signal()
             }
-            _ = done.wait(timeout: .now() + 10)
+            _ = done.wait(timeout: .now() + sendWait)
         }
     }
 }
