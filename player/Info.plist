@@ -77,5 +77,30 @@
 	<string>To access videos in the Documents folder.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
 	<string>To access videos in the Downloads folder.</string>
+
+	<!-- A Stash server over plain http. LAN addresses and bare host names work
+	     without this; Tailscale addresses and names don't -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>100.64.0.0/10</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+			<key>ts.net</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>To browse and play videos from a Stash server.</string>
 </dict>
 </plist>

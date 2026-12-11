@@ -2242,6 +2242,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 duration: 3600)
         }
 
+        checkStashServer()
+
         if let url = videoURL {
             loadVideo(url)
         }
@@ -2364,6 +2366,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("[player] Controls: Space pause · R or headset Fn button — recenter · F projection · G stereo · V flip")
         print("[player]           ←/→ ±15s · ↑/↓ volume · 9/0 brightness · +/- fisheye FOV / screen size · H fix hev1 · Q quit")
         print("[player]           debug: P prediction · [/] lookahead · T lookahead mode · S scanout · C chromatic")
+    }
+
+    private func checkStashServer() {
+        guard let server = StashConfig.server else { return }
+        StashClient(server: server).version { result in
+            switch result {
+            case .success(let version): print("[stash] server version \(version)")
+            case .failure(let error): print("[stash] unreachable: \(error.message)")
+            }
+        }
     }
 
     private static func fixUpCalibration(_ calibration: inout [Float]) {

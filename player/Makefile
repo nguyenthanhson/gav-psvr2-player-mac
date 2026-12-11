@@ -6,14 +6,23 @@ APP = PSVR2Player.app
 
 all: $(APP)
 
+# Files that need only Foundation (no AppKit, no libusb): also built into the checks
+CORE = media.swift stashmodel.swift stashclient.swift
+
+test: $(CORE) tests/main.swift
+	swiftc $(CORE) tests/main.swift -framework AVFoundation -o tests/run
+	./tests/run
+
 cpsvr2.o: cpsvr2.c cpsvr2.h
 	clang -O2 -Wall $(LIBUSB_CFLAGS) -c cpsvr2.c -o cpsvr2.o
 
 lut.o: lut.c
 	clang -O2 -c lut.c -o lut.o
 
-psvr2player: main.swift overlay.swift sweeper.swift meta.swift passthrough.swift remux.swift hevtag.swift subtitles.swift cpsvr2.o lut.o cpsvr2.h
-	swiftc -O -import-objc-header cpsvr2.h main.swift overlay.swift sweeper.swift meta.swift passthrough.swift remux.swift hevtag.swift subtitles.swift cpsvr2.o lut.o \
+APP_SWIFT = main.swift overlay.swift sweeper.swift meta.swift passthrough.swift remux.swift hevtag.swift subtitles.swift
+
+psvr2player: $(APP_SWIFT) $(CORE) cpsvr2.o lut.o cpsvr2.h
+	swiftc -O -import-objc-header cpsvr2.h $(APP_SWIFT) $(CORE) cpsvr2.o lut.o \
 		$(LIBUSB_LDFLAGS) \
 		-framework AppKit -framework Metal -framework MetalKit \
 		-framework AVFoundation -framework CoreAudio -framework CoreVideo \
@@ -30,6 +39,6 @@ $(APP): psvr2player Info.plist environment.jpg
 	@echo "Done: $(APP) — run ./play [file]"
 
 clean:
-	rm -rf psvr2player cpsvr2.o lut.o $(APP)
+	rm -rf tests/run psvr2player cpsvr2.o lut.o $(APP)
 
-.PHONY: all clean
+.PHONY: all clean test

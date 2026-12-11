@@ -21,3 +21,4 @@ video/
 .DS_Store
 
 .idea
+player/tests/run
