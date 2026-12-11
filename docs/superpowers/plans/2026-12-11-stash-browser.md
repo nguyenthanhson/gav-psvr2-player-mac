@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Code, comments, UI strings, logs, docs and commit messages in English. Log tag `[stash]`.
-- No new dependencies, no SwiftPM, no Xcode project. `make` must compile cleanly.
+- No new dependencies, no SwiftPM, no Xcode project. `make` must succeed with no new warnings (some deprecation warnings exist today).
 - Every new Swift file goes into the `psvr2player` rule in `player/Makefile` (dependency list and `swiftc` line).
 - All overlay and playback state is main-thread. Network, image decoding and `hev1` inspection never block it.
 - With `stashURL` unset, the player behaves exactly as today and shows no Stash button.
@@ -141,7 +141,7 @@ let json = Data("""
  {"id":"3","title":"no file","resume_time":0,"files":[],"paths":{"stream":"http://s/scene/3/stream"}}]}}}
 """.utf8)
 let r = try! StashParse.scenes(json)
-check(r.count == 3 && r.scenes.count == 2, "scene without a file is skipped")
+check(r.count == 3 && r.scenes.count == 2, "unreadable scene is skipped; count stays the server total, which drives paging")
 check(r.scenes[0].displayTitle == "a_180_sbs.mp4" && r.scenes[0].resumeTime == 0, "fallbacks")
 let server = URL(string: "http://s")!
 check(r.scenes[0].source(server: server).persistenceKey == "stash:oshash:abc", "oshash key")
@@ -158,7 +158,7 @@ Turn the three trailing comments into `check` calls.
 - [ ] **Step 4: Implement the three files** to the interfaces above. `StashConfig.server` logs once if the value is set but unusable.
 - [ ] **Step 5: Run `make test`** — expected: `0 failed`.
 - [ ] **Step 6: Add the `Info.plist` keys** exactly as in the spec's "Network settings" section.
-- [ ] **Step 7: Smoke-test from the bundle.** At launch, if a server is set, call `version` and log `[stash] server version <v>` or `[stash] unreachable: <reason>`. Run `defaults write local.psvr2player stashURL "<server>"`, `make`, `./play`. Expected: the version line. A `-1022` error means the plist keys are wrong; stop and fix before Task 2.
+- [ ] **Step 7: Smoke-test from the bundle.** At launch, if a server is set, call `version` and log `[stash] server version <v>` or `[stash] unreachable: <reason>`. Run `defaults write local.psvr2player stashURL "<server>"`, `make`, `./play`. Expected: the version line. Then, with temporary code that is not committed, load `.duration` of an `AVURLAsset` on one scene's `paths.stream` from the same bundle and log it. Expected: the duration. A `-1022` error from either means the plist keys are wrong; stop and fix before Task 2.
 - [ ] **Step 8: Commit** — "Add Stash client, queries and a test harness."
 
 ---
@@ -292,6 +292,11 @@ struct PlayTimeTracker {
     mutating func takeUnsent() -> Double
 }
 enum ResumeRule { static func resumeTime(position: Double, duration: Double) -> Double? }
+struct ResumeGate {                                    // may a position be reported?
+    private(set) var isOpen: Bool                      // starts true
+    mutating func arm()                                // a resume seek is about to be issued
+    mutating func seekFinished(_ finished: Bool)       // opens only when finished
+}
 protocol ActivitySink {                                // done is called off the main thread
     func saveActivity(sceneID: String, resumeTime: Double?, playDuration: Double, done: @escaping (Error?) -> Void)
     func addPlay(sceneID: String, done: @escaping (Error?) -> Void)
@@ -299,8 +304,8 @@ protocol ActivitySink {                                // done is called off the
 extension StashClient: ActivitySink
 final class ActivityReporter {
     init(sceneID: String, sink: ActivitySink)
-    func sample(playing: Bool, position: Double, duration: Double, now: Double)
-    func close(position: Double, duration: Double, now: Double)
+    func sample(playing: Bool, position: Double?, duration: Double, now: Double)   // nil: send no position
+    func close(position: Double?, duration: Double, now: Double)
     static func drain(timeout: Double)                 // waits for queued reports
 }
 ```
@@ -321,17 +326,22 @@ check(ResumeRule.resumeTime(position: 10, duration: 600) == nil, "before 15 s")
 check(ResumeRule.resumeTime(position: 100, duration: 600) == 100, "middle")
 check(ResumeRule.resumeTime(position: 580, duration: 600) == 0, "last 30 s resets")
 check(ResumeRule.resumeTime(position: 30, duration: 50) == nil, "short clip")
+var gate = ResumeGate(); check(gate.isOpen, "nothing to resume")
+gate.arm(); check(!gate.isOpen, "closed while resuming")
+gate.seekFinished(false); check(!gate.isOpen, "interrupted or failed seek keeps it closed")
+gate.seekFinished(true); check(gate.isOpen, "landed")
 ```
 
 With a recording fake sink, drive the reporter one sample per second, then `drain`:
-- never played, then `close` → no calls at all (failed open, or stopped before the resume seek);
+- never played, then `close` → no calls at all (failed open);
+- 45 s of play with `position: nil` → durations sum to 45 and every `resumeTime` is nil (resume seek not landed);
 - 45 s of play then `close` → `playDuration` values sum to 45, exactly one `addPlay`, positions in the order sent;
 - 20 s of play → no `addPlay`;
 - a sink that returns an error → the lost duration is not resent.
 
 - [ ] **Step 2: `make test`** — expected: compile errors.
 - [ ] **Step 3: Implement `activity.swift`.** Report when `unsent >= 10`, on playing → not playing, and on `close`; `addPlay` once when `total >= 30`. `close` sends nothing if playback never started.
-- [ ] **Step 4: Wire into `VideoSource`** for Stash sources: sample from KVO on `player.timeControlStatus` (`playing == (.playing)`) and a 1 s timer, `now = CACurrentMediaTime()`, `position = pendingSeek?.seconds ?? player.currentTime().seconds`. `stop()` calls `close` once. `applicationWillTerminate` stops the Stash source and calls `ActivityReporter.drain(timeout: 2)`. Failures log `[stash]` only.
+- [ ] **Step 4: Wire into `VideoSource`** for Stash sources: sample from KVO on `player.timeControlStatus` (`playing == (.playing)`) and a 1 s timer, `now = CACurrentMediaTime()`, `position = gate.isOpen ? (pendingSeek?.seconds ?? player.currentTime().seconds) : nil`. Add `VideoSource.resume(at seconds: Double)`, which calls `gate.arm()` and then `seek(to:)`; `AppDelegate.play` uses it for `resumeAt > 15`. `seek(to:)` passes its completion's `finished` to `gate.seekFinished` (only the newest seek's completion counts, as for `pendingSeek`). `stop()` calls `close` once. `applicationWillTerminate` stops the Stash source and calls `ActivityReporter.drain(timeout: 2)`. Failures log `[stash]` only.
 - [ ] **Step 5: `make && make test`.**
 - [ ] **Step 6: Verify on the scene the user names** (ask first): play 45 s with a pause in the middle, Stop; the web UI shows play count +1, play duration up by about the played seconds, and the right resume position. Stop within a second of reopening: the position is unchanged.
 - [ ] **Step 7: Commit** — "Record resume position, play time and play count in Stash."
@@ -357,7 +367,8 @@ struct StashBrowser {
     private(set) var generation: Int      // bumps on every change of what is shown
     mutating func select(_ tab: StashTab, newSeed: Int)  // reclicking Random reshuffles
     mutating func open(_ name: StashName); mutating func back()
-    mutating func page(by delta: Int, total: Int)        // clamped
+    mutating func page(by delta: Int, total: Int)        // clamped; total is the server count
+    mutating func clamp(total: Int) -> Bool              // true if the current page was past the end; reload
     var listing: SceneListing? { get }    // nil while a name list is showing
 }
 enum StashLayout {                         // CG coordinates, origin bottom-left, 1024×512
@@ -392,13 +403,16 @@ b.select(.random, newSeed: 7); b.page(by: 1, total: 100)
 check(b.listing == .random(seed: 7) && b.gridPage == 2, "seed kept while paging")
 let g = b.generation; b.select(.random, newSeed: 9)
 check(b.seed == 9 && b.gridPage == 1 && b.generation != g, "reclick reshuffles, old replies are stale")
+b.page(by: 2, total: 24); check(b.clamp(total: 8) && b.gridPage == 1, "library shrank")
+check(!b.clamp(total: 8), "already in range")
 ```
 
 Plus: after `select(.performers)`, `page(by: 1, …)`, `open(name)`, `back()` the list page is 2 again and `listing == nil`; every `StashLayout` rect lies inside 1024×512 and no two tiles, titles or bottom buttons overlap.
 
 - [ ] **Step 2: `make test`** — expected: compile errors.
 - [ ] **Step 3: Implement the model, then `StashView`** for Recent and Random (name tabs may draw an empty list until Task 7).
-  - A reply is applied only if `generation` still matches.
+  - A reply is applied only if `generation` still matches; then `clamp(total:)`, reloading if it moved.
+  - Page numbers use the server `count`. A page whose entries were all skipped shows "Nothing playable on this page" and still pages.
   - Thumbnails: at most 3 downloads at once, decoded off main with ImageIO to ≤ 480 px, left half only when `width / height >= 1.9`, `NSCache` of 200, cancelled on page change and `disappear`.
   - Tile: screenshot (placeholder on failure), duration, height as `<h>p`, progress bar from `resumeTime`, title truncated with an ellipsis.
   - Failure: "Can't reach Stash" with Retry and Files.

@@ -46,8 +46,9 @@ Measured with throwaway app bundles on macOS 27: without keys, App Transport
 Security rejects `http` (error -1022) to Tailscale addresses (`100.64/10`) and
 to `*.ts.net` names, for both `URLSession` and `AVPlayer`. Private LAN addresses
 and unqualified host names already work. `NSAllowsLocalNetworking` does not help
-with Tailscale. These two exceptions are sufficient, and arbitrary loads stay
-off:
+with Tailscale. Address-range keys do take effect: with only `100.64.0.0/10` an
+IP in that range loads, and with an unrelated range it is still rejected. These
+two exceptions are sufficient, and arbitrary loads stay off:
 
 ```xml
 <key>NSAppTransportSecurity</key>
@@ -67,7 +68,8 @@ off:
 ```
 
 Not verified: the local network prompt when reaching another machine on the LAN,
-and the address-range exception on macOS older than 27.
+and the address-range exception on macOS older than 27 (if it is not honoured
+there, a `ts.net` name still works).
 
 ## Approaches considered
 
@@ -115,6 +117,8 @@ The README documents the command.
   or be skipped at a page edge; accepted. A page past the new end is clamped.
 - Only `.mp4`, `.m4v` and `.mov` files are listed, filtered in the query, so
   every tile can be opened.
+- Page numbers come from the server's total, since paging happens on the server.
+  An entry the player can't read leaves its page short, never renumbers pages.
 
 ### Performers, Studios, Tags
 
@@ -225,9 +229,10 @@ A per-opening session object, on the main thread:
 - On open, resume from the scene's `resume_time`. `ResumeStore` is neither read
   nor written for Stash scenes (today `loadVideo`, `savePosition` and the
   end-of-file observer all use it).
-- Never report a position before the initial resume seek has landed (use the
-  seek target while one is pending), and report nothing for a video that failed
-  to open. Otherwise the saved position would be overwritten with 0.
+- When there is a position to resume, no position is reported until a seek has
+  completed successfully (played time still is). After that, a pending seek
+  reports its target. Nothing at all is reported for a video that never played.
+  Otherwise the saved position could be overwritten.
 - Same position rules as local files: no position sent before 15 s or for clips
   under 60 s; within 30 s of the end it is reset to 0.
 - `sceneAddPlay(id)` once per opening, when `total` reaches 30 s.
