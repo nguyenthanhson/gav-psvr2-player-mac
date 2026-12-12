@@ -47,7 +47,7 @@ struct Uniforms {
     float4 p3;       // panel in tan space: center (xy), half-sizes (zw)
     float4 p4;       // x: has video, y: full-range YUV, z: BT.2020, w: BGRA frame
     float4 p5;       // x: passthrough on, y: camera FOV (rad), z: brightness, w: camera mode
-    float4 p6;       // x: camera convergence, y: video stereo depth (fractions of frame)
+    float4 p6;       // x: camera convergence, y: video stereo depth (fractions of frame), z: mipmapped sphere video, w: cubic luma
     float4 p7;       // flat screen: half-sizes in tan units (xy), eye disparity (z), background brightness (w)
     float4 p8;       // subtitles: x on, y center (tan up), zw half-sizes in tan units
 };
@@ -138,16 +138,49 @@ static float3 yuv_to_rgb(float y, float2 cbcr, bool fullRange, bool bt2020) {
     return saturate(rgb);
 }
 
+// Catmull-Rom reconstruction of mip level 0 in 5 bilinear taps (the corner
+// taps of the full 4x4 kernel have negligible weight). Bilinear magnification
+// is visibly soft: a 4K 180° source is stretched ~2x on the panel
+static float4 sample_catmull_rom(texture2d<float> tex, sampler s, float2 uv) {
+    float2 size = float2(tex.get_width(), tex.get_height());
+    float2 pos = uv * size;
+    float2 c = floor(pos - 0.5) + 0.5;
+    float2 f = pos - c;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 t0 = (c - 1.0) / size;
+    float2 t3 = (c + 2.0) / size;
+    float2 t12 = (c + w2 / w12) / size;
+    float4 r = tex.sample(s, float2(t12.x, t0.y), level(0)) * (w12.x * w0.y)
+             + tex.sample(s, float2(t0.x, t12.y), level(0)) * (w0.x * w12.y)
+             + tex.sample(s, float2(t12.x, t12.y), level(0)) * (w12.x * w12.y)
+             + tex.sample(s, float2(t3.x, t12.y), level(0)) * (w3.x * w12.y)
+             + tex.sample(s, float2(t12.x, t3.y), level(0)) * (w12.x * w3.y);
+    float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return r / wsum;
+}
+
 // lod is the mip level of the luma plane; the 4:2:0 chroma plane is half
-// the size, so the same footprint is one level lower there
+// the size, so the same footprint is one level lower there. Where the frame
+// is magnified or ~1:1 (lod ~ 0) the luma is reconstructed with Catmull-Rom
+// instead of bilinear (cubic: p6.w); chroma stays bilinear, it is half-res anyway
 static float3 sample_video(texture2d<float> texY, texture2d<float> texCbCr, sampler s,
-                           float2 uv, float lod, float4 p4) {
+                           float2 uv, float lod, float4 p4, bool cubic) {
+    float t = saturate(lod * 2.0); // 0: pure cubic .. 1: pure (tri)linear
+    bool useCubic = cubic && t < 1.0;
     if (p4.w > 0.5) {
-        return texY.sample(s, uv, level(lod)).rgb;
+        float3 lin = t > 0.0 || !useCubic ? texY.sample(s, uv, level(lod)).rgb : float3(0.0);
+        float3 cub = useCubic ? saturate(sample_catmull_rom(texY, s, uv).rgb) : float3(0.0);
+        return !useCubic ? lin : (t > 0.0 ? mix(cub, lin, t) : cub);
     }
-    float yv = texY.sample(s, uv, level(lod)).r;
+    float yl = t > 0.0 || !useCubic ? texY.sample(s, uv, level(lod)).r : 0.0;
+    float yc = useCubic ? sample_catmull_rom(texY, s, uv).r : 0.0;
+    float yv = !useCubic ? yl : (t > 0.0 ? mix(yc, yl, t) : yc);
     float2 cc = texCbCr.sample(s, uv, level(max(lod - 1.0, 0.0))).rg;
-    return yuv_to_rgb(yv, cc, p4.y > 0.5, p4.z > 0.5);
+    return yuv_to_rgb(saturate(yv), cc, p4.y > 0.5, p4.z > 0.5);
 }
 
 fragment float4 fs_main(VSOut in [[stage_in]],
@@ -257,7 +290,8 @@ fragment float4 fs_main(VSOut in [[stage_in]],
                 }
                 float2 texels = pixTan / (2.0 * uni.p7.xy) * eyeTex;
                 float lod = max(log2(max(texels.x, texels.y)), 0.0);
-                sampled = sample_video(videoY, videoCbCr, smpMip, layout_uv(suv, stereo, eye), lod, uni.p4);
+                sampled = sample_video(videoY, videoCbCr, smpMip, layout_uv(suv, stereo, eye), lod, uni.p4,
+                                       uni.p6.w > 0.5);
             } else {
                 sampled = float3(0.16);
             }
@@ -266,8 +300,36 @@ fragment float4 fs_main(VSOut in [[stage_in]],
             if (!valid) {
                 continue;
             }
+            // Sources denser than the panel (8K) come as a mipmapped copy
+            // (p6.z, see Renderer.sphereNeedsMip): the level follows the
+            // angular size of one output pixel
+            float lod = 0.0;
+            if (hasVideo && uni.p6.z > 0.5) {
+                float pixTan = 0.000921 * scale[ch] * length(float2(k3, k4));
+                float ang = pixTan * rsqrt(1.0 + tanx * tanx + tanyDown * tanyDown);
+                float2 eyeTex = float2(videoY.get_width(), videoY.get_height());
+                if (stereo == 1) {
+                    eyeTex.x *= 0.5;
+                } else if (stereo == 2) {
+                    eyeTex.y *= 0.5;
+                }
+                float2 texels;
+                if (mode == 2) {
+                    // equidistant fisheye: tangential stretch theta/sin(theta)
+                    float theta = acos(clamp(-w.z, -1.0, 1.0));
+                    float stretch = theta > 1e-3 ? theta / sin(theta) : 1.0;
+                    texels = ang * stretch * eyeTex / fovRad;
+                } else {
+                    // equirect: columns bunch up toward the poles by 1/cos(lat)
+                    float cosLat = max(sqrt(max(1.0 - w.y * w.y, 0.0)), 0.05);
+                    float lonScale = mode == 1 ? (1.0 / PI) : (0.5 / PI);
+                    texels = float2(ang / cosLat * eyeTex.x * lonScale, ang * eyeTex.y / PI);
+                }
+                lod = max(log2(max(texels.x, texels.y)) - 0.25, 0.0);
+            }
             sampled = hasVideo
-                ? sample_video(videoY, videoCbCr, smp, uv, 0.0, uni.p4)
+                ? sample_video(videoY, videoCbCr, uni.p6.z > 0.5 ? smpMip : smp, uv, lod, uni.p4,
+                               uni.p6.w > 0.5)
                 : float3(0.16); // background when no file is open
         }
 
@@ -721,7 +783,7 @@ struct Uniforms {
     var p3: SIMD4<Float> // panel: center and half-sizes in tan space
     var p4: SIMD4<Float> // has video, full-range YUV, BT.2020
     var p5: SIMD4<Float> // passthrough on, camera FOV (rad), brightness, camera mode
-    var p6: SIMD4<Float> // camera convergence, video stereo depth
+    var p6: SIMD4<Float> // camera convergence, video stereo depth, mipmapped sphere video, cubic luma
     var p7: SIMD4<Float> // flat screen: half-sizes in tan units, eye disparity, background brightness
     var p8: SIMD4<Float> // subtitles: on, center (tan up), half-sizes in tan units
 }
@@ -1353,6 +1415,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     var calibration: [Float]
     var chromaticEnabled = true
     var scanlineEnabled = true
+    // Catmull-Rom luma where the video is magnified (Y key to compare with bilinear)
+    var cubicLuma = true
     var overlay: UIOverlay!
     // Playback rate; reset to 1× when a new file is opened
     var playbackRate: Float = 1.0
@@ -1633,6 +1697,26 @@ final class Renderer: NSObject, MTKViewDelegate {
         return (dstY, dstCbCr)
     }
 
+    // 180°/360° video denser than the panel (8K) shimmers with plain bilinear
+    // sampling, so it goes through the mipmapped copy too. ~17+ source pixels
+    // per degree against the panel's ~20 (more toward the lens edge, where
+    // each panel pixel covers more of the picture) is the point where it pays
+    // for the per-frame blit. Lower-res sources are magnified: no mips there
+    private func sphereNeedsMip() -> Bool {
+        guard let v = video, let y = v.textureY, config.projection != .flat else { return false }
+        var eyeW = Float(y.width)
+        var eyeH = Float(y.height)
+        if config.stereo == .sbs { eyeW *= 0.5 } else if config.stereo == .tb { eyeH *= 0.5 }
+        let degrees: Float
+        let texels: Float
+        switch config.projection {
+        case .equirect360: degrees = 360; texels = eyeW
+        case .equirect180: degrees = 180; texels = eyeW
+        default: degrees = max(config.fisheyeFovDeg, 1); texels = min(eyeW, eyeH)
+        }
+        return texels / degrees >= 17
+    }
+
     func stopVideo() {
         guard let v = video else { return }
         v.savePosition()
@@ -1763,8 +1847,9 @@ final class Renderer: NSObject, MTKViewDelegate {
               let rpd = view.currentRenderPassDescriptor,
               let cmd = queue.makeCommandBuffer() else { return }
         let flat = video != nil && config.projection == .flat
-        let flatFrame = flat ? mipmappedVideo(cmd) : nil
-        if !flat {
+        let sphereMip = !flat && sphereNeedsMip()
+        let flatFrame = flat || sphereMip ? mipmappedVideo(cmd) : nil
+        if !flat && !sphereMip {
             mipY = nil
             mipCbCr = nil
             mipSource = nil
@@ -1850,7 +1935,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 (passthrough?.fovDeg ?? 150) * .pi / 180,
                 passthrough?.brightness ?? 1.6,
                 Float(passthrough?.source.rawValue ?? 0)),
-            p6: SIMD4(passthrough?.convergence ?? 0, env != nil ? 0 : config.depth, 0, 0),
+            p6: SIMD4(passthrough?.convergence ?? 0, env != nil ? 0 : config.depth,
+                      sphereMip ? 1 : 0, cubicLuma ? 1 : 0),
             p7: flatScreenParams(flat),
             p8: subtitle.params)
 
@@ -2023,6 +2109,9 @@ final class PlayerView: MTKView {
         case 8: // C
             r.chromaticEnabled.toggle()
             print("[player] chromatic correction: \(r.chromaticEnabled ? "on" : "off")")
+        case 16: // Y — luma resampling: Catmull-Rom / bilinear
+            r.cubicLuma.toggle()
+            print("[player] luma resampling: \(r.cubicLuma ? "Catmull-Rom" : "bilinear")")
         case 2: // D
             if let layer = self.layer as? CAMetalLayer {
                 layer.displaySyncEnabled.toggle()
@@ -2467,7 +2556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         print("[player] Controls: Space pause · R or headset Fn button — recenter · F projection · G stereo · V flip")
         print("[player]           ←/→ ±15s · ↑/↓ volume · 9/0 brightness · +/- fisheye FOV / screen size · H fix hev1 · Q quit")
-        print("[player]           debug: P prediction · [/] lookahead · T lookahead mode · S scanout · C chromatic")
+        print("[player]           debug: P prediction · [/] lookahead · T lookahead mode · S scanout · C chromatic · Y sharp resampling")
     }
 
     private func checkStashServer() {
